@@ -97,10 +97,40 @@ chmod +x DeckCast-0.1.4-x86_64.AppImage
    - Move mouse to reveal the floating top bar (**Disconnect**, **Fullscreen**, **Fit / Fill / 1:1**, **Live Resolution Switcher**, **Audio Mute & Volume**, **Input Forwarding**, **HUD**).
 
 ### B. Over Direct USB-C Networking (Lowest Latency, Zero Wi-Fi Needed)
-DeckCast automatically ranks USB-C Ethernet interfaces (`usb0`, `enp*u*`) ahead of wired Ethernet and Wi-Fi.
-1. Connect a USB-C cable (with USB Ethernet gadget / adapter) between Steam Deck and Debian laptop.
-2. On Debian (NetworkManager): **Settings → Network → USB/Wired Ethernet → IPv4 → Shared to other computers**.
-3. Open DeckCast on both machines: the device card displays a green **`USB-C Net`** badge and routes all traffic over the cable automatically.
+DeckCast automatically inspects all active IPv4 interfaces and ranks them **`USB-C Net` > `Ethernet` > `Wi-Fi`**. Even while both machines stay on Wi-Fi for internet access, DeckCast automatically selects the shared USB-C subnet, displays a green **`USB-C Net`** badge on the Host card, and routes all video & audio over the cable at **< 1 ms RTT**.
+
+#### Option 1 — Direct USB-C to USB-C Data Cable (Zero Adapters)
+The Steam Deck OLED supports **USB Dual-Role Device (DRD)** mode so it can expose a high-speed USB network interface (`usb0`) directly to your laptop:
+
+1. **One-time Steam Deck BIOS toggle:**
+   - Power off Steam Deck → hold **Volume Up (`+`) + Power** → **Setup Utility → Advanced → USB Configuration → USB Dual Role Device** → change `XHCI` to **`DRD`** → **Exit & Save**.
+   *(Normal USB hubs/drives keep working — DRD simply lets the Deck act as a USB device when connected to a PC.)*
+2. **Connect a USB-C to USB-C data cable** between your Steam Deck and Debian laptop (USB 3.x recommended for 1–5 Gbps; even a USB 2.0 data cable provides ~300 Mbps).
+3. **Enable USB-C Ethernet on Steam Deck** (RAM-only kernel module — does **not** touch the read-only SteamOS rootfs; resets cleanly on reboot):
+   - Either run our helper script (uses high-speed USB 3.x CDC-NCM with `g_ether` fallback):
+     ```bash
+     bash packaging/steamos/enable-usbc-net.sh
+     ```
+   - Or load `g_ether` manually in Konsole:
+     ```bash
+     sudo modprobe g_ether
+     ```
+4. **Enable IPv4 sharing on your Debian laptop (one-time):**
+   - GUI: **Settings → Network → USB Ethernet → IPv4 → Shared to other computers** → Apply.
+   - Or CLI (replace `usb0` with the interface name shown by `ip -brief link`):
+     ```bash
+     nmcli connection add type ethernet \
+       ifname usb0 con-name deck-usbc \
+       ipv4.method shared
+     nmcli connection up deck-usbc
+     ```
+5. Open **DeckCast** on both machines — your Steam Deck appears with a green **`USB-C Net`** badge (`10.42.0.x`) automatically!
+
+#### Option 2 — Plug-and-Play Zero-BIOS Way (USB-C Dock / Ethernet Adapter)
+If you prefer zero BIOS changes and zero Steam Deck commands:
+1. Connect an Ethernet cable directly between your Steam Deck's USB-C dock/Ethernet dongle and your Debian laptop's Ethernet port.
+2. On Debian, set that Wired connection's IPv4 method to **Shared to other computers**.
+3. Open **DeckCast** on both machines — it automatically prefers the gigabit wired link over Wi-Fi.
 
 ### C. Headless CLI Verification & Benchmark
 ```bash

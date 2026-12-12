@@ -36,7 +36,7 @@ jobs:
           VER="${DECKCAST_VERSION#v}"
           DECKCAST_VERSION="$VER" bash packaging/deb/build-deb.sh
           DECKCAST_VERSION="$VER" bash packaging/appimage/build-appimage.sh
-          cp packaging/steamos/install-steamos.sh packaging/steamos/add-to-steam.py dist/
+          cp packaging/steamos/install-steamos.sh packaging/steamos/add-to-steam.py packaging/steamos/enable-usbc-net.sh dist/
       - uses: actions/upload-artifact@v4
         with:
           name: linux-artifacts
