@@ -16,6 +16,7 @@ pub struct ViewportState {
     pub video_size: (u32, u32),
     pub is_fullscreen: bool,
     pub scaling_mode: ScalingMode,
+    pub sharp_filter: bool,
     pub show_hud: bool,
     pub audio_muted: bool,
     pub audio_volume: f32,
@@ -32,6 +33,7 @@ impl Default for ViewportState {
             video_size: (1280, 800),
             is_fullscreen: false,
             scaling_mode: ScalingMode::Fit,
+            sharp_filter: false,
             show_hud: true,
             audio_muted: false,
             audio_volume: 1.0,
@@ -67,7 +69,13 @@ pub fn render_receiver_viewport(
         resolution_change: None,
     };
 
-    // Pull latest decoded frame from hardware/software decoder directly onto OpenGL texture
+    // Pull latest decoded frame from hardware/software decoder directly onto OpenGL texture.
+    // Use NEAREST filtering in pixel-exact 1:1 or Sharp mode for razor-sharp text & pixel art.
+    let tex_opts = if vp.sharp_filter || vp.scaling_mode == ScalingMode::Native1to1 {
+        TextureOptions::NEAREST
+    } else {
+        TextureOptions::LINEAR
+    };
     if let Some(frame) = frame_slot.take_if_newer(&mut vp.last_frame_gen) {
         vp.video_size = (frame.width, frame.height);
         let img = ColorImage::from_rgba_unmultiplied(
@@ -75,9 +83,9 @@ pub fn render_receiver_viewport(
             &frame.rgba,
         );
         if let Some(tex) = &mut vp.texture {
-            tex.set(img, TextureOptions::LINEAR);
+            tex.set(img, tex_opts);
         } else {
-            vp.texture = Some(ctx.load_texture("deckcast_video", img, TextureOptions::LINEAR));
+            vp.texture = Some(ctx.load_texture("deckcast_video", img, tex_opts));
         }
     }
 
@@ -110,11 +118,13 @@ pub fn render_receiver_viewport(
         .frame(egui::Frame::none().fill(Color32::BLACK))
         .show(ctx, |ui| {
             let avail = ui.max_rect();
+            let ppp = ctx.pixels_per_point().max(0.5);
 
-            // Compute scaled video rectangle (Fit / Fill / 1:1)
+            // Compute HiDPI-accurate scaled video rectangle (Fit / Fill / 1:1 / Stretch)
             let vid_w = vp.video_size.0.max(1) as f32;
             let vid_h = vp.video_size.1.max(1) as f32;
-            let (draw_rect, uv_rect) = compute_video_layout(avail, vid_w, vid_h, vp.scaling_mode);
+            let (draw_rect, uv_rect) =
+                compute_video_layout(avail, vid_w, vid_h, ppp, vp.scaling_mode);
 
             let resp = ui.allocate_rect(avail, egui::Sense::click_and_drag());
             if resp.double_clicked() && !vp.input_forwarding {
@@ -159,19 +169,19 @@ pub fn render_receiver_viewport(
                 vp.last_mouse_move.elapsed() < Duration::from_millis(2800) || pointer_near_top;
 
             if show_toolbar {
-                let bar_pos = Pos2::new(avail.center().x, avail.min.y + 18.0);
+                let max_bar_w = (avail.width() - 28.0).max(320.0);
                 egui::Area::new(egui::Id::new("deckcast_floating_toolbar"))
                     .anchor(egui::Align2::CENTER_TOP, [0.0, 14.0])
                     .order(egui::Order::Foreground)
                     .show(ctx, |ui| {
-                        let _ = bar_pos;
+                        ui.set_max_width(max_bar_w);
                         egui::Frame::none()
-                            .fill(Color32::from_rgba_unmultiplied(15, 18, 26, 228))
-                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36)))
+                            .fill(Color32::from_rgba_unmultiplied(13, 17, 25, 232))
+                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 38)))
                             .rounding(Rounding::same(14.0))
                             .inner_margin(Margin::symmetric(14.0, 8.0))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     // Disconnect button
                                     let disc_btn = egui::Button::new(
                                         RichText::new("Disconnect").color(Color32::WHITE).strong(),
@@ -193,11 +203,12 @@ pub fn render_receiver_viewport(
                                         actions.toggle_fullscreen = true;
                                     }
 
-                                    // Scaling selector (Fit / Fill / 1:1)
+                                    // Scaling selector (Fit / Fill / 1:1 / Stretch) + Sharp/Smooth filter
                                     for mode in [
                                         ScalingMode::Fit,
                                         ScalingMode::Fill,
                                         ScalingMode::Native1to1,
+                                        ScalingMode::Stretch,
                                     ] {
                                         let active = vp.scaling_mode == mode;
                                         let btn = egui::Button::new(
@@ -216,15 +227,43 @@ pub fn render_receiver_viewport(
                                             vp.scaling_mode = mode;
                                         }
                                     }
+                                    let filter_btn = egui::Button::new(
+                                        RichText::new(if vp.sharp_filter { "Sharp" } else { "Smooth" })
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(if vp.sharp_filter {
+                                        p.ok
+                                    } else {
+                                        Color32::from_rgb(30, 35, 48)
+                                    });
+                                    if ui
+                                        .add(filter_btn)
+                                        .on_hover_text("Toggle pixel-crisp Nearest vs Smooth Linear GPU scaling")
+                                        .clicked()
+                                    {
+                                        vp.sharp_filter = !vp.sharp_filter;
+                                    }
 
                                     ui.separator();
 
-                                    // Live Resolution Switcher (fits Receiver screen cleanly on the fly)
+                                    // Live Resolution Switcher (Match Window / Match Screen / Presets)
+                                    let win_phys_w = (((avail.width() * ppp) as u32) & !1).clamp(640, 3840);
+                                    let win_phys_h = (((avail.height() * ppp) as u32) & !1).clamp(480, 2160);
                                     let cur_res = format!("{}×{}", vp.video_size.0, vp.video_size.1);
                                     egui::ComboBox::from_id_salt("vp_res_picker")
                                         .selected_text(RichText::new(cur_res).color(Color32::WHITE))
-                                        .width(108.0)
+                                        .width(114.0)
                                         .show_ui(ui, |ui| {
+                                            let win_lbl = format!("Fit Window ({win_phys_w}×{win_phys_h})");
+                                            if ui
+                                                .selectable_label(
+                                                    vp.video_size == (win_phys_w, win_phys_h),
+                                                    win_lbl,
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.resolution_change = Some((win_phys_w, win_phys_h));
+                                            }
                                             let (nw, nh) = native_screen_size;
                                             let fit_lbl = format!("Fit Screen ({nw}×{nh})");
                                             if ui
@@ -234,7 +273,7 @@ pub fn render_receiver_viewport(
                                                 actions.resolution_change = Some((nw, nh));
                                             }
                                             for (w, h, lbl) in [
-                                                (1280, 800, "1280×800 (Deck)"),
+                                                (1280, 800, "1280×800 (Deck Native)"),
                                                 (1920, 1080, "1920×1080 (1080p)"),
                                                 (1920, 1200, "1920×1200 (16:10)"),
                                                 (1280, 720, "1280×720 (720p)"),
@@ -338,17 +377,32 @@ pub fn render_receiver_viewport(
                             .inner_margin(Margin::symmetric(12.0, 8.0))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
+                                    let fps_col = if stats.fps >= 48.0 {
+                                        p.ok
+                                    } else if stats.fps >= 24.0 {
+                                        p.warn
+                                    } else {
+                                        p.danger
+                                    };
+                                    let lat_col = if stats.e2e_latency_ms <= 25.0 {
+                                        p.ok
+                                    } else if stats.e2e_latency_ms <= 55.0 {
+                                        p.warn
+                                    } else {
+                                        p.danger
+                                    };
                                     ui.label(
                                         RichText::new(format!("{:.1} FPS", stats.fps))
                                             .monospace()
                                             .strong()
-                                            .color(p.ok),
+                                            .color(fps_col),
                                     );
                                     ui.label(RichText::new("│").color(p.border));
                                     ui.label(
                                         RichText::new(format!("{:.1} ms E2E", stats.e2e_latency_ms))
                                             .monospace()
-                                            .color(Color32::WHITE),
+                                            .strong()
+                                            .color(lat_col),
                                     );
                                     ui.label(RichText::new("│").color(p.border));
                                     ui.label(
@@ -363,8 +417,8 @@ pub fn render_receiver_viewport(
                                             .color(Color32::WHITE),
                                     );
                                 });
-                                ui.add_space(3.0);
-                                ui.horizontal(|ui| {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(format!(
                                             "{}×{}",
@@ -385,6 +439,13 @@ pub fn render_receiver_viewport(
                                         &codec_lbl,
                                         if stats.hw_accelerated { p.ok } else { p.warn },
                                     );
+                                    if stats.audio_active {
+                                        badge(
+                                            ui,
+                                            if vp.audio_muted { "Audio Muted" } else { "Opus Audio" },
+                                            if vp.audio_muted { p.warn } else { p.ok },
+                                        );
+                                    }
                                     if let ReceiverState::Streaming { display_mode, .. } = rx_state {
                                         let dm = match display_mode {
                                             DisplayMode::Mirror => "Mirror",
@@ -406,6 +467,7 @@ fn compute_video_layout(
     avail: Rect,
     vid_w: f32,
     vid_h: f32,
+    pixels_per_point: f32,
     mode: ScalingMode,
 ) -> (Rect, Rect) {
     let full_uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
@@ -415,8 +477,12 @@ fn compute_video_layout(
             let size = Vec2::new(vid_w * scale, vid_h * scale);
             (Rect::from_center_size(avail.center(), size), full_uv)
         }
+        ScalingMode::Stretch => (avail, full_uv),
         ScalingMode::Native1to1 => {
-            let size = Vec2::new(vid_w.min(avail.width()), vid_h.min(avail.height()));
+            // Convert physical video pixels into exact HiDPI logical points for 1:1 physical pixel clarity
+            let logical_w = vid_w / pixels_per_point;
+            let logical_h = vid_h / pixels_per_point;
+            let size = Vec2::new(logical_w.min(avail.width()), logical_h.min(avail.height()));
             (Rect::from_center_size(avail.center(), size), full_uv)
         }
         ScalingMode::Fill => {

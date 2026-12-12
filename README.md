@@ -2,11 +2,12 @@
 
 Turn any laptop or desktop (built first for **Debian Linux** and **Steam Deck OLED running SteamOS**) into a low-latency wireless or wired USB-C external display — either **Mirroring** the Host or acting as an **Extended Second Monitor**.
 
-- **Unified App:** Every installation can act as **Host (Share Screen)** or **Display (Receiver)** with a single mode toggle.
-- **SteamOS Safe:** Runs 100% in user-space under `/home/deck/` — **never** requires `steamos-readonly disable` or `pacman`.
-- **Hardware Accelerated First:** Automatically probes **VA-API** (Steam Deck AMD APU + Intel/AMD laptops), **NVENC/NVDEC**, **VideoToolbox**, and **D3D11VA/MF**, falling back gracefully to ultrafast zerolatency software H.264/HEVC.
-- **Native GPU Viewport + HUD:** Hardware-decoded video renders straight to an OpenGL texture with an auto-hiding floating toolbar (`Disconnect`, `Fullscreen F11`, `Fit / Fill / 1:1`, `Audio Mute & Volume`, `Remote Mouse/Keyboard Input`, `Performance HUD`).
-- **Steam Deck Ergonomics:** Dark-mode-first (with Light toggle), readable at `1280×800`, with native gamepad (`D-pad`, `A/B/X/Y`, `LB/RB`), keyboard, and touch support.
+- **Unified App:** Every installation can act as **Host (Share Screen)** or **Display (Receiver)** with a single mode switch.
+- **SteamOS Safe:** Runs 100% in user-space under `/home/deck/` — **never** requires `steamos-readonly disable` or `pacman`, and survives SteamOS updates.
+- **Hardware Accelerated + Self-Healing:** Automatically probes **VA-API** (Steam Deck AMD VCN + Intel/AMD laptops), **NVENC/NVDEC**, **VideoToolbox**, and **D3D11VA/MF**. If a Wi-Fi UDP drop ever causes a hardware decoder driver fault, DeckCast automatically recovers in resilient low-latency software decode on the next keyframe (`≤ 0.5 s`) with zero permanent freeze.
+- **Jitter-Free Low-Latency Opus Audio:** Streams system audio at 48 kHz stereo **128 kbps low-delay Opus** over a dedicated `TCP_NODELAY` channel with PipeWire/PulseAudio hardware-clock pacing and click-free ramped mute/volume control.
+- **Resolution Auto-Fit, High-Acuity Rescaling & Live Switcher:** One-click **`Match This Screen (WxH)`** on the Receiver, **Lanczos** sharp text rescaling (`Desktop / Coding`), HiDPI physical-pixel-exact **`1:1`**, **`Fit` / `Fill` / `1:1` / `Stretch`** + **`Sharp` / `Smooth`** GPU texture filter, and a live **`Fit Window (W×H)`** / resolution switcher inside the floating viewport toolbar.
+- **Native GPU Viewport, Responsive UI & Gamepad Support:** Dark-mode-first (with Light theme toggle), crisp system fonts, responsive layout from narrow tiled windows to Steam Deck `1280×800` and HiDPI screens, auto-hiding floating toolbar (`Disconnect`, `Fullscreen F11`, `Fit / Fill / 1:1`, `Resolution`, `Audio + Volume`, `Remote Input`, `Performance HUD`), PIN pairing popup, and Steam Deck gamepad navigation.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for module details and extension traits.
 
@@ -15,48 +16,72 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for module details and extension traits.
 ## 1. Quickstart (3-Click Flow)
 
 1. Open **DeckCast** on both machines.
-2. On the **Steam Deck** (or Host), select **Share Screen (Host)** → click **Start Sharing Screen** (note the 6-digit PIN or click **Show QR Code**).
-3. On your **Debian Laptop** (or Receiver), select **Use as Display (Receiver)** → click **Connect** next to the auto-discovered device (enter the 6-digit PIN if enabled) → streaming begins immediately!
+2. On your **Steam Deck** (or Host), select **Share Screen (Host)** → click **Start Sharing Screen** (note the 6-digit PIN or click **Show QR Code**).
+3. On your **Debian Laptop** (or Receiver), select **Use as Display (Receiver)** → click **`Match This Screen`** if desired → click **Connect** next to the auto-discovered Host → enter the 6-digit PIN in the popup modal → streaming begins immediately!
 
 ---
 
 ## 2. Installing on Steam Deck OLED (SteamOS)
 
-> Zero root access required. Everything stays in `/home/deck/Applications/DeckCast` and persists across SteamOS updates.
+> Zero root access required. Everything installs under `/home/deck/Applications/DeckCast/`.
 
-1. Switch to **Desktop Mode** on your Steam Deck and copy `DeckCast-0.1.0-x86_64.AppImage` and `packaging/steamos/` to `/home/deck/Downloads/`.
-2. Run the user-space installer:
+1. Switch to **Desktop Mode** (**STEAM button → Power → Switch to Desktop**) and open **Konsole**.
+2. Download and run the user-space installer (short wrap-proof commands):
    ```bash
-   chmod +x packaging/steamos/install-steamos.sh
-   bash packaging/steamos/install-steamos.sh dist/DeckCast-0.1.0-x86_64.AppImage
+   mkdir -p ~/Downloads/deckcast
+   cd ~/Downloads/deckcast
+   BASE="https://github.com/aeskafi/deck-cast"
+   REL="$BASE/releases/download/v0.1.4"
+   curl -fLO "$REL/DeckCast-0.1.4-x86_64.AppImage"
+   curl -fLO "$REL/install-steamos.sh"
+   curl -fLO "$REL/add-to-steam.py"
+   chmod +x DeckCast-0.1.4-x86_64.AppImage \
+     install-steamos.sh add-to-steam.py
+   bash install-steamos.sh \
+     ./DeckCast-0.1.4-x86_64.AppImage
    ```
-3. This creates:
-   - `/home/deck/Applications/DeckCast/DeckCast.AppImage`
-   - A Desktop shortcut (`~/Desktop/DeckCast.desktop`)
-   - A **Non-Steam Game** entry in Steam so you can launch DeckCast directly in **Gaming Mode (`gamescope`)**!
-   - *(Manual fallback for Gaming Mode)*: In Steam Desktop Mode → **Games → Add a Non-Steam Game to My Library → Browse → `/home/deck/Applications/DeckCast/DeckCast.AppImage`**.
+3. This automatically:
+   - Installs `/home/deck/Applications/DeckCast/DeckCast.AppImage`
+   - Adds a **Desktop shortcut** (`~/Desktop/DeckCast.desktop`)
+   - Registers **DeckCast** as a **Non-Steam Game** for **Gaming Mode** (**Library → Non-Steam → DeckCast**)
+   - Runs automatic VA-API, PipeWire, audio, and network diagnostics
 
-### Gaming Mode vs. Desktop Mode Notes
-- **Gaming Mode (`gamescope`):** Supports Mirror Mode with gamepad controls (`LB/RB` switch Host/Receiver, `A` start/connect, `B` disconnect/back, `X` fullscreen, `Y` toggle HUD). Requesting Extended Mode cleanly degrades to Mirror Mode with an in-UI notice.
-- **Desktop Mode (KDE Plasma):** Supports both **Mirror Mode** and **Extended Second Display** (via KWin virtual output) plus optional remote keyboard & mouse control from your Debian laptop.
+*(Manual Gaming Mode fallback: in Desktop Mode open **Steam → Games → Add a Non-Steam Game → Browse → `/home/deck/Applications/DeckCast/DeckCast.AppImage`**.)*
+
+### Gaming Mode vs. Desktop Mode
+- **Gaming Mode (`gamescope`):** Mirror Mode with full gamepad navigation (`LB/RB` switch Host/Receiver, `A` start/connect, `B` back/disconnect, `X` fullscreen, `Y` HUD). Requesting Extended Mode gracefully degrades to Mirror Mode with an on-screen notice.
+- **Desktop Mode (KDE Plasma):** Supports **Mirror Mode**, **Extended Second Display** (via KWin virtual output), **XDG ScreenCast Portal** (Wayland) & safe auto-scaled X11 capture, and optional remote mouse/keyboard control.
 
 ---
 
-## 3. Installing on Debian Linux (Lenovo Laptop)
+## 3. Installing on Debian / Ubuntu Linux
 
 ### Option A — Installable `.deb` Package (Recommended)
+Automatically installs required media, PipeWire/PulseAudio, and GStreamer runtime dependencies:
+
 ```bash
-sudo apt install ./dist/deckcast_0.1.0_amd64.deb
+BASE="https://github.com/aeskafi/deck-cast"
+REL="$BASE/releases/download/v0.1.4"
+curl -fLo /tmp/deckcast.deb \
+  "$REL/deckcast_0.1.4_amd64.deb"
+sudo apt install /tmp/deckcast.deb
 ```
-*(Optional for best Intel/AMD VA-API hardware decode & PipeWire audio)*:
+*(Or using GitHub CLI `gh`)*:
 ```bash
-sudo apt install mesa-va-drivers intel-media-va-driver vainfo pipewire-audio
+gh release download v0.1.4 \
+  -R aeskafi/deck-cast \
+  -p "deckcast_0.1.4_amd64.deb" \
+  -D /tmp --clobber
+sudo apt install /tmp/deckcast.deb
 ```
 
-### Option B — Portable AppImage
+### Option B — Portable AppImage (No `sudo` required)
 ```bash
-chmod +x dist/DeckCast-0.1.0-x86_64.AppImage
-./dist/DeckCast-0.1.0-x86_64.AppImage
+BASE="https://github.com/aeskafi/deck-cast"
+REL="$BASE/releases/download/v0.1.4"
+curl -fLO "$REL/DeckCast-0.1.4-x86_64.AppImage"
+chmod +x DeckCast-0.1.4-x86_64.AppImage
+./DeckCast-0.1.4-x86_64.AppImage
 ```
 
 ---
@@ -64,29 +89,30 @@ chmod +x dist/DeckCast-0.1.0-x86_64.AppImage
 ## 4. Testing Guide: Steam Deck OLED ↔ Debian Laptop
 
 ### A. Over 5 GHz / Wi-Fi 6 (Zero-Config)
-1. Ensure both devices are on the same local Wi-Fi network (avoid guest/AP-isolated SSIDs).
-2. On Steam Deck: open **DeckCast** → **Share Screen (Host)** → **Start Sharing Screen**.
-3. On Debian laptop: open **DeckCast** → **Use as Display (Receiver)** → wait 1–2 seconds for `steamdeck` to appear under **Discovered Hosts (mDNS)** → enter the 6-digit PIN → click **Connect**.
-4. Choose **Gaming (Ultra-Low Latency)** for 60/90 FPS games or **Desktop / Coding (Sharp Text)** + **1:1** scaling for crisp text.
+1. Connect both machines to the same local Wi-Fi network (avoid AP-isolated guest SSIDs).
+2. On Steam Deck: **Share Screen (Host)** → **Start Sharing Screen**.
+3. On Debian laptop: **Use as Display (Receiver)** → wait ~2 seconds for `steamdeck` to appear under **Discovered Hosts** → click **Connect** → enter the 6-digit PIN in the popup modal.
+4. While streaming:
+   - Double-click video or press **`F11`** for borderless fullscreen.
+   - Move mouse to reveal the floating top bar (**Disconnect**, **Fullscreen**, **Fit / Fill / 1:1**, **Live Resolution Switcher**, **Audio Mute & Volume**, **Input Forwarding**, **HUD**).
 
 ### B. Over Direct USB-C Networking (Lowest Latency, Zero Wi-Fi Needed)
-DeckCast automatically ranks USB-C network interfaces (`usb0`, `enp*u*`) ahead of Ethernet and Wi-Fi when both devices advertise multiple IPs.
+DeckCast automatically ranks USB-C Ethernet interfaces (`usb0`, `enp*u*`) ahead of wired Ethernet and Wi-Fi.
+1. Connect a USB-C cable (with USB Ethernet gadget / adapter) between Steam Deck and Debian laptop.
+2. On Debian (NetworkManager): **Settings → Network → USB/Wired Ethernet → IPv4 → Shared to other computers**.
+3. Open DeckCast on both machines: the device card displays a green **`USB-C Net`** badge and routes all traffic over the cable automatically.
 
-1. Connect a USB-C data cable between the Steam Deck OLED and Debian laptop (or via a USB-C Ethernet adapter / Linux USB gadget `g_ether` / NetworkManager Shared Link):
-   - On the Debian laptop (NetworkManager): open **Settings → Network → Wired/USB Ethernet → IPv4 → Shared to other computers** (assigns `10.42.0.1/24` on Debian and `10.42.0.x` to Steam Deck automatically via DHCP).
-2. Open DeckCast on both devices: the device card will automatically display a green **`USB-C Net`** badge and route TCP control + UDP video/audio over the direct cable!
-
-### C. Headless CLI Verification & Loopback Benchmark
-Verify streaming, hardware acceleration, and latency independently of the GUI:
+### C. Headless CLI Verification & Benchmark
 ```bash
-# 1. Inspect hardware VA-API, PipeWire, audio, and network interfaces
+# Inspect VA-API, PipeWire, audio, and network interfaces
 deckcast-cli --diagnostics
 
-# 2. Terminal 1: Start Host with deterministic synthetic test pattern
+# Terminal 1: Start Host with synthetic test pattern
 deckcast-cli --host --pin 123456 --test-pattern
 
-# 3. Terminal 2: Connect Receiver for 5 seconds and print real-time FPS/latency/bitrate
-deckcast-cli --receiver 127.0.0.1:54717 --pin 123456 --preset gaming --duration-secs 5
+# Terminal 2: Connect Receiver for 5s and measure FPS/latency/bitrate
+deckcast-cli --receiver 127.0.0.1:54717 \
+  --pin 123456 --preset gaming --duration-secs 5
 ```
 
 ---
@@ -95,35 +121,50 @@ deckcast-cli --receiver 127.0.0.1:54717 --pin 123456 --preset gaming --duration-
 
 ### Prerequisites (Debian / Ubuntu)
 ```bash
-sudo apt install build-essential pkg-config dpkg-dev ffmpeg libx11-dev libgl-dev
+sudo apt install build-essential pkg-config dpkg-dev ffmpeg \
+  libx11-dev libgl-dev
 ```
-Rust toolchain (`1.85+`): `rustup` or distro `rustc`/`cargo`.
+Rust toolchain `1.85+` (`rustc` / `cargo`).
 
-### Build, Test & Package Locally
 ```bash
-# Run all unit + live hardware loopback integration tests
+# Run all unit & live hardware loopback integration tests
 cargo test --workspace
 
 # Build optimized release binaries
 cargo build --release --workspace
 
-# Build Debian .deb package -> dist/deckcast_0.1.0_amd64.deb
+# Build Debian .deb -> dist/deckcast_<ver>_amd64.deb
 bash packaging/deb/build-deb.sh
 
-# Build SteamOS / Linux AppImage & portable tarball -> dist/DeckCast-0.1.0-x86_64.AppImage
+# Build SteamOS / Linux AppImage -> dist/DeckCast-<ver>-x86_64.AppImage
 bash packaging/appimage/build-appimage.sh
 ```
 
-Tagging a release (`git tag v0.1.0 && git push origin v0.1.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build and publish `.deb`, `.AppImage`, Windows `.exe`/`.zip`, and macOS `.dmg` artifacts automatically.
+Pushing a version tag (`git tag v0.1.4 && git push origin v0.1.4`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build and publish Linux (`.deb`, `.AppImage`), Windows (`.exe`, `.zip`), and macOS (`.dmg`) release artifacts.
 
 ---
 
-## 6. Troubleshooting
+## 6. Network Ports & Troubleshooting
+
+### Ports Used
+| Port | Protocol | Purpose |
+|---|---|---|
+| `5353` | UDP | mDNS zero-config discovery (`_deckcast._tcp.local.`) |
+| `54717` | TCP | Control plane, PIN pairing, input forwarding, RTT ping *(auto-falls back if busy)* |
+| `54718` | UDP | Low-latency H.264/HEVC video stream |
+| `54719` | TCP | Jitter-free 128 kbps low-delay Opus audio stream |
+
+On Debian with `ufw`:
+```bash
+sudo ufw allow 54717/tcp
+sudo ufw allow 54718/udp
+sudo ufw allow 54719/tcp
+```
 
 | Symptom | Fix |
 |---|---|
-| **Device doesn't appear in mDNS list** | Allow ports in firewall (`ufw` / `firewalld`): `5353/udp` (mDNS), `54717/tcp` (Control), `54718:54719/udp` (Video & Audio). You can always connect directly via **Manual Connect** (`<IP>:54717`) or **QR Code**. |
-| **Diagnostics shows Software fallback instead of VA-API** | Run `vainfo` to verify your GPU driver. On Debian: `sudo apt install mesa-va-drivers intel-media-va-driver && sudo usermod -aG render,video $USER` then re-login. DeckCast automatically detects CQP-only vs CBR/VBR VA-API drivers. |
-| **Wayland screen capture prompt doesn't appear** | Ensure `xdg-desktop-portal` + `xdg-desktop-portal-kde` (or `-gtk`) and `pipewire` are running, and `gstreamer1.0-pipewire` is installed. To force XWayland/X11 capture, launch with `DECKCAST_FORCE_X11=1 deckcast`. |
-| **Remote mouse/keyboard forwarding inactive on Host** | Enable **Allow Receiver to control Host mouse & keyboard** on Host and grant `/dev/uinput` access on Debian: `sudo usermod -aG input $USER` and `echo 'KERNEL=="uinput", MODE="0660", GROUP="input"' \| sudo tee /etc/udev/rules.d/99-deckcast-uinput.rules && sudo udevadm control --reload-rules`. |
-| **Extended Mode falls back to Mirror Mode** | SteamOS Gaming Mode (`gamescope`) supports one compositor display surface; switch to SteamOS Desktop Mode (KDE Plasma) for an Extended Second Monitor. |
+| **Device doesn't appear in mDNS list** | Allow `5353/udp` and `54717/tcp` in firewall, or connect directly via **Manual Connect** (`<IP>:54717`) or **QR Code**. |
+| **Diagnostics shows Software fallback instead of VA-API** | Run `vainfo` to verify GPU drivers. On Debian: `sudo apt install mesa-va-drivers intel-media-va-driver && sudo usermod -aG render,video $USER` then re-login. |
+| **Wayland ScreenCast prompt doesn't appear** | Ensure `xdg-desktop-portal`, `pipewire`, and `gstreamer1.0-pipewire` are running. To force X11/XWayland capture: `DECKCAST_FORCE_X11=1 deckcast`. |
+| **Remote mouse/keyboard forwarding inactive on Host** | Enable **Allow Receiver to control Host mouse & keyboard** on Host and grant `/dev/uinput` access on Debian: `sudo usermod -aG input $USER` and add udev rule `KERNEL=="uinput", MODE="0660", GROUP="input"`. |
+| **Extended Mode falls back to Mirror Mode** | SteamOS Gaming Mode (`gamescope`) supports one compositor surface; switch to SteamOS Desktop Mode (KDE Plasma) for an Extended Second Monitor. |

@@ -393,7 +393,7 @@ fn spawn_decoder_child(
         VideoCodec::H264 => "h264",
         VideoCodec::Hevc => "hevc",
     };
-    let scale_arg = format!("scale={width}:{height}");
+    let scale_arg = format!("scale={width}:{height}:flags=lanczos");
     cmd.args([
         "-f",
         in_fmt,

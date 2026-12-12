@@ -25,9 +25,17 @@ impl CodecBackend for EncoderSelection {
         // Ensure even dimensions required by YUV420P/NV12 hardware encoders
         let out_w = (config.width & !1).max(64);
         let out_h = (config.height & !1).max(64);
-        // Aspect-preserving fit + black padding so 16:10 Steam Deck fits cleanly on 16:9 laptops without distortion
+        // Use Lanczos high-acuity scaling for Desktop/Coding (razor-sharp text) and crisp bicubic otherwise
+        let scale_flags = match config.preset {
+            deckcast_protocol::QualityPreset::DesktopCoding => {
+                "lanczos+accurate_rnd+full_chroma_int"
+            }
+            deckcast_protocol::QualityPreset::Gaming => "bilinear",
+            _ => "bicubic+accurate_rnd",
+        };
+        // Aspect-preserving fit + black padding so 16:10 Steam Deck never stretches on 16:9 laptops
         let fit_scale = format!(
-            "scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2"
+            "scale={out_w}:{out_h}:flags={scale_flags}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2"
         );
         let bitrate = format!("{}k", config.bitrate_kbps);
         let maxrate = format!("{}k", (config.bitrate_kbps as f32 * 1.15) as u32);

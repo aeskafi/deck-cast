@@ -1,32 +1,19 @@
 use crate::diagnostics::command_exists;
-use crate::pipeline::now_unix_us;
-use crate::traits::MediaTransport;
-use crate::transport::UdpMediaTransport;
-use anyhow::Result;
-use deckcast_protocol::MediaPacketKind;
-use std::collections::VecDeque;
+use anyhow::{Context, Result};
 use std::net::SocketAddr;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
-/// 48 kHz, 2 channels, s16le, 5 ms frame = 240 samples * 4 bytes = 960 bytes.
-/// Fits inside a single unfragmented UDP packet (960 + 24 = 984 B < 1500 B MTU),
-/// eliminating multi-fragment Wi-Fi packet loss on audio.
+/// 48 kHz, 2 channels, s16le, 20 ms decoded chunk = 960 samples * 4 bytes = 3840 bytes.
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u16 = 2;
-pub const AUDIO_CHUNK_BYTES: usize = 960;
-pub const AUDIO_CHUNK_MS: u64 = 5;
-
-/// Pre-buffer 10 packets (~50 ms) to absorb Wi-Fi jitter cleanly, and cap at 32 packets (~160 ms)
-/// so audio stays tightly synchronized with video.
-const JITTER_PREBUFFER_CHUNKS: usize = 10;
-const JITTER_MAX_CHUNKS: usize = 32;
+pub const AUDIO_CHUNK_BYTES: usize = 3840;
 
 #[derive(Clone)]
 pub struct AudioControlState {
@@ -73,73 +60,63 @@ impl AudioControlState {
     }
 }
 
-pub fn apply_pcm_s16le_gain(samples: &mut [u8], muted: bool, volume: f32) {
-    if muted || volume <= 0.0001 {
+/// Apply gain with smooth linear ramping from `prev_gain` to `target_gain` across the
+/// stereo s16le buffer so muting, unmuting, or dragging the volume slider never clicks/pops.
+pub fn apply_pcm_s16le_gain_ramped(samples: &mut [u8], prev_gain: &mut f32, muted: bool, volume: f32) {
+    let target = if muted { 0.0 } else { volume.clamp(0.0, 1.5) };
+    let start = *prev_gain;
+
+    if start <= 0.0001 && target <= 0.0001 {
         samples.fill(0);
+        *prev_gain = 0.0;
         return;
     }
-    if (volume - 1.0).abs() < 0.005 {
+    if (start - 1.0).abs() < 0.002 && (target - 1.0).abs() < 0.002 {
+        *prev_gain = 1.0;
         return;
     }
-    for chunk in samples.chunks_exact_mut(2) {
-        let s = i16::from_le_bytes([chunk[0], chunk[1]]);
-        let scaled = ((s as f32) * volume).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-        chunk.copy_from_slice(&scaled.to_le_bytes());
+
+    // Ramp across stereo frames (4 bytes per frame: L i16 + R i16)
+    let frame_count = samples.len() / 4;
+    if frame_count == 0 {
+        *prev_gain = target;
+        return;
     }
+    let denom = frame_count as f32;
+    for (idx, frame) in samples.chunks_exact_mut(4).enumerate() {
+        let t = (idx + 1) as f32 / denom;
+        let g = start + (target - start) * t;
+        let l = i16::from_le_bytes([frame[0], frame[1]]);
+        let r = i16::from_le_bytes([frame[2], frame[3]]);
+        let l_out = ((l as f32) * g).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        let r_out = ((r as f32) * g).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        frame[0..2].copy_from_slice(&l_out.to_le_bytes());
+        frame[2..4].copy_from_slice(&r_out.to_le_bytes());
+    }
+    *prev_gain = target;
 }
 
-/// Adaptive jitter buffer that smooths Wi-Fi UDP arrival bursts into a steady PCM stream.
-pub struct AudioJitterBuffer {
-    queue: VecDeque<Vec<u8>>,
-    primed: bool,
-    prebuffer: usize,
-    max_chunks: usize,
+/// Simple non-ramped gain helper kept for convenience/tests.
+pub fn apply_pcm_s16le_gain(samples: &mut [u8], muted: bool, volume: f32) {
+    let mut g = if muted { 0.0 } else { volume.clamp(0.0, 1.5) };
+    apply_pcm_s16le_gain_ramped(samples, &mut g, muted, volume);
 }
 
-impl AudioJitterBuffer {
-    pub fn new(prebuffer: usize, max_chunks: usize) -> Self {
-        Self {
-            queue: VecDeque::with_capacity(max_chunks),
-            primed: false,
-            prebuffer: prebuffer.max(1),
-            max_chunks: max_chunks.max(prebuffer + 2),
-        }
-    }
-
-    pub fn push(&mut self, chunk: Vec<u8>) {
-        while self.queue.len() >= self.max_chunks {
-            self.queue.pop_front();
-        }
-        self.queue.push_back(chunk);
-        if !self.primed && self.queue.len() >= self.prebuffer {
-            self.primed = true;
-        }
-    }
-
-    /// Pop the next paced chunk, returning `None` while initially priming.
-    /// On momentary underrun after priming, fades cleanly to silence instead of stalling playback.
-    pub fn pop_paced(&mut self) -> Option<Vec<u8>> {
-        if !self.primed {
-            return None;
-        }
-        match self.queue.pop_front() {
-            Some(c) => Some(c),
-            None => {
-                // Re-prime cleanly on extended dropout
-                self.primed = false;
-                Some(vec![0u8; AUDIO_CHUNK_BYTES])
-            }
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.queue.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
-    }
+fn ffmpeg_supports_libopus() -> bool {
+    std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("libopus"))
+        .unwrap_or(false)
 }
+
+/// Wire protocol byte sent at the start of the dedicated TCP_NODELAY audio stream:
+/// `1` = Ogg-Opus (128 kbps, 20 ms lowdelay, 12x lower Wi-Fi bandwidth, zero jitter/loss),
+/// `2` = Raw 48 kHz stereo s16le PCM fallback.
+const AUDIO_WIRE_OGG_OPUS: u8 = 1;
+const AUDIO_WIRE_RAW_PCM: u8 = 2;
 
 pub struct AudioSenderHandle {
     stop_tx: Option<oneshot::Sender<()>>,
@@ -147,7 +124,24 @@ pub struct AudioSenderHandle {
 
 impl AudioSenderHandle {
     pub async fn start(target: SocketAddr, use_test_tone: bool) -> Result<Self> {
-        let transport = UdpMediaTransport::bind("0.0.0.0:0").await?;
+        let mut stream = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            TcpStream::connect(target),
+        )
+        .await
+        .context("audio TCP connect timed out")?
+        .with_context(|| format!("failed to connect audio TCP stream to {target}"))?;
+        let _ = stream.set_nodelay(true);
+
+        let use_opus = ffmpeg_supports_libopus();
+        let mode_byte = if use_opus {
+            AUDIO_WIRE_OGG_OPUS
+        } else {
+            AUDIO_WIRE_RAW_PCM
+        };
+        stream.write_all(&[mode_byte]).await?;
+        stream.flush().await?;
+
         let (stop_tx, mut stop_rx) = oneshot::channel();
 
         tokio::spawn(async move {
@@ -163,24 +157,47 @@ impl AudioSenderHandle {
                 ]);
             } else if cfg!(target_os = "linux") {
                 let source = detect_linux_audio_monitor().unwrap_or_else(|| "default".into());
-                cmd.args(["-thread_queue_size", "128", "-f", "pulse", "-i", &source]);
+                cmd.args(["-thread_queue_size", "256", "-f", "pulse", "-i", &source]);
             } else if cfg!(target_os = "macos") {
                 cmd.args(["-f", "avfoundation", "-i", ":0"]);
             } else {
                 cmd.args(["-f", "dshow", "-i", "audio=virtual-audio-capturer"]);
             }
 
+            // Smooth async resampling eliminates PipeWire/PulseAudio clock-slip crackles
             cmd.args([
+                "-af",
+                "aresample=async=1:first_pts=0",
                 "-ac",
                 "2",
                 "-ar",
                 "48000",
-                "-f",
-                "s16le",
-                "-flush_packets",
-                "1",
-                "pipe:1",
             ]);
+
+            if use_opus {
+                cmd.args([
+                    "-c:a",
+                    "libopus",
+                    "-b:a",
+                    "128k",
+                    "-vbr",
+                    "off",
+                    "-frame_duration",
+                    "20",
+                    "-application",
+                    "lowdelay",
+                    "-f",
+                    "ogg",
+                    "-page_duration",
+                    "20000",
+                    "-flush_packets",
+                    "1",
+                    "pipe:1",
+                ]);
+            } else {
+                cmd.args(["-f", "s16le", "-flush_packets", "1", "pipe:1"]);
+            }
+
             cmd.stdout(Stdio::piped()).stderr(Stdio::null());
 
             let Ok(mut child) = cmd.spawn() else {
@@ -192,29 +209,34 @@ impl AudioSenderHandle {
                 return;
             };
 
-            info!("Audio sender streaming 48kHz stereo PCM (5ms unfragmented UDP) to {target}");
-            let mut frame_id = 1u32;
-            let mut buf = vec![0u8; AUDIO_CHUNK_BYTES];
+            info!(
+                "Audio sender streaming {} over TCP_NODELAY to {target}",
+                if use_opus {
+                    "48kHz stereo Opus 128kbps (lowdelay)"
+                } else {
+                    "48kHz stereo PCM"
+                }
+            );
 
+            let mut buf = vec![0u8; 4096];
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => {
                         let _ = child.kill().await;
                         break;
                     }
-                    read_res = stdout.read_exact(&mut buf) => {
+                    read_res = stdout.read(&mut buf) => {
                         match read_res {
-                            Ok(_) => {
-                                let ts = now_unix_us();
-                                let _ = transport
-                                    .send_frame(target, MediaPacketKind::Audio, frame_id, ts, 0, &buf)
-                                    .await;
-                                frame_id = frame_id.wrapping_add(1);
-                            }
-                            Err(_) => {
+                            Ok(0) | Err(_) => {
                                 debug!("Audio sender stream ended");
                                 let _ = child.kill().await;
                                 break;
+                            }
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    let _ = child.kill().await;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -263,65 +285,184 @@ pub struct AudioReceiverHandle {
 
 impl AudioReceiverHandle {
     pub async fn start(bind_port: u16, control: AudioControlState, headless: bool) -> Result<Self> {
-        let transport = UdpMediaTransport::bind(&format!("0.0.0.0:{bind_port}")).await?;
-        let local_port = transport.local_addr()?.port();
+        let listener = TcpListener::bind(format!("0.0.0.0:{bind_port}"))
+            .await
+            .with_context(|| format!("failed to bind audio TCP port {bind_port}"))?;
+        let local_port = listener.local_addr()?.port();
         let (stop_tx, mut stop_rx) = oneshot::channel();
 
-        let jitter = Arc::new(Mutex::new(AudioJitterBuffer::new(
-            JITTER_PREBUFFER_CHUNKS,
-            JITTER_MAX_CHUNKS,
-        )));
-        let jitter_rx = Arc::clone(&jitter);
-        let control_rx = control.clone();
-
-        // Task 1: Receive UDP audio datagrams into adaptive jitter buffer
-        let rx_task = tokio::spawn(async move {
-            loop {
-                match transport.recv_frame().await {
-                    Ok(frame) => {
-                        control_rx.set_active(true);
-                        let mut jb = jitter_rx.lock().await;
-                        jb.push(frame.data);
-                    }
-                    Err(e) => {
-                        warn!("Audio UDP recv error: {e}");
-                        break;
+        tokio::spawn(async move {
+            let mut stream = tokio::select! {
+                _ = &mut stop_rx => return,
+                res = listener.accept() => {
+                    match res {
+                        Ok((s, peer)) => {
+                            let _ = s.set_nodelay(true);
+                            info!("Audio receiver connected from {peer} on TCP :{local_port}");
+                            s
+                        }
+                        Err(e) => {
+                            warn!("Audio accept error: {e}");
+                            return;
+                        }
                     }
                 }
-            }
-        });
+            };
 
-        // Task 2: Steady 5ms paced playback into PipeWire/PulseAudio (smooth Wi-Fi jitter absorption)
-        tokio::spawn(async move {
+            let mut mode_buf = [0u8; 1];
+            if stream.read_exact(&mut mode_buf).await.is_err() {
+                return;
+            }
+            let wire_mode = mode_buf[0];
+
             let mut player = if headless {
                 None
             } else {
                 spawn_audio_player()
             };
-            let mut stdin = player.as_mut().and_then(|c| c.stdin.take());
-            let mut ticker = tokio::time::interval(Duration::from_millis(AUDIO_CHUNK_MS));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut player_stdin = player.as_mut().and_then(|c| c.stdin.take());
+            let mut prev_gain = if control.is_muted() {
+                0.0
+            } else {
+                control.volume()
+            };
 
-            loop {
-                tokio::select! {
-                    _ = &mut stop_rx => {
-                        rx_task.abort();
-                        if let Some(mut c) = player {
-                            let _ = c.kill().await;
-                        }
-                        control.set_active(false);
-                        break;
+            if wire_mode == AUDIO_WIRE_OGG_OPUS {
+                // Spawn low-latency FFmpeg Ogg-Opus -> s16le PCM decoder
+                let mut dec = Command::new("ffmpeg");
+                dec.args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-probesize",
+                    "4096",
+                    "-analyzeduration",
+                    "50000",
+                    "-f",
+                    "ogg",
+                    "-i",
+                    "pipe:0",
+                    "-f",
+                    "s16le",
+                    "-ac",
+                    "2",
+                    "-ar",
+                    "48000",
+                    "-flush_packets",
+                    "1",
+                    "pipe:1",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+
+                let Ok(mut dec_child) = dec.spawn() else {
+                    warn!("Audio receiver failed to spawn ffmpeg Opus decoder");
+                    if let Some(mut p) = player {
+                        let _ = p.kill().await;
                     }
-                    _ = ticker.tick() => {
-                        let maybe_chunk = {
-                            let mut jb = jitter.lock().await;
-                            jb.pop_paced()
-                        };
-                        if let Some(mut pcm) = maybe_chunk {
-                            apply_pcm_s16le_gain(&mut pcm, control.is_muted(), control.volume());
-                            if let Some(ref mut writer) = stdin {
-                                if writer.write_all(&pcm).await.is_err() {
-                                    stdin = None;
+                    return;
+                };
+                let Some(mut dec_stdin) = dec_child.stdin.take() else {
+                    let _ = dec_child.kill().await;
+                    return;
+                };
+                let Some(mut dec_stdout) = dec_child.stdout.take() else {
+                    let _ = dec_child.kill().await;
+                    return;
+                };
+
+                // Feed TCP Ogg-Opus stream into decoder stdin
+                let feed_task = tokio::spawn(async move {
+                    let mut net_buf = vec![0u8; 4096];
+                    loop {
+                        match stream.read(&mut net_buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if dec_stdin.write_all(&net_buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+
+                // Hardware-clock-paced playback: read 20 ms decoded PCM chunks and pipe straight into PipeWire/PulseAudio
+                let mut pcm = vec![0u8; AUDIO_CHUNK_BYTES];
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => {
+                            feed_task.abort();
+                            let _ = dec_child.kill().await;
+                            if let Some(mut p) = player {
+                                let _ = p.kill().await;
+                            }
+                            control.set_active(false);
+                            break;
+                        }
+                        res = dec_stdout.read_exact(&mut pcm) => {
+                            match res {
+                                Ok(_) => {
+                                    control.set_active(true);
+                                    apply_pcm_s16le_gain_ramped(
+                                        &mut pcm,
+                                        &mut prev_gain,
+                                        control.is_muted(),
+                                        control.volume(),
+                                    );
+                                    if let Some(ref mut writer) = player_stdin {
+                                        if writer.write_all(&pcm).await.is_err() {
+                                            player_stdin = None;
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    feed_task.abort();
+                                    let _ = dec_child.kill().await;
+                                    if let Some(mut p) = player {
+                                        let _ = p.kill().await;
+                                    }
+                                    control.set_active(false);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Raw s16le PCM fallback
+                let mut pcm = vec![0u8; AUDIO_CHUNK_BYTES];
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => {
+                            if let Some(mut p) = player {
+                                let _ = p.kill().await;
+                            }
+                            control.set_active(false);
+                            break;
+                        }
+                        res = stream.read_exact(&mut pcm) => {
+                            match res {
+                                Ok(_) => {
+                                    control.set_active(true);
+                                    apply_pcm_s16le_gain_ramped(
+                                        &mut pcm,
+                                        &mut prev_gain,
+                                        control.is_muted(),
+                                        control.volume(),
+                                    );
+                                    if let Some(ref mut writer) = player_stdin {
+                                        if writer.write_all(&pcm).await.is_err() {
+                                            player_stdin = None;
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    if let Some(mut p) = player {
+                                        let _ = p.kill().await;
+                                    }
+                                    control.set_active(false);
+                                    break;
                                 }
                             }
                         }
@@ -357,14 +498,14 @@ fn spawn_audio_player() -> Option<tokio::process::Child> {
             "--format=s16",
             "--rate=48000",
             "--channels=2",
-            "--latency=60ms",
+            "--latency=80ms",
             "-",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
         if let Ok(c) = cmd.spawn() {
-            info!("Audio receiver using pw-play (PipeWire jitter-buffered 60ms)");
+            info!("Audio receiver using pw-play (PipeWire smooth 80ms clock-paced)");
             return Some(c);
         }
     }
@@ -375,13 +516,13 @@ fn spawn_audio_player() -> Option<tokio::process::Child> {
             "--format=s16le",
             "--rate=48000",
             "--channels=2",
-            "--latency-msec=60",
+            "--latency-msec=80",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
         if let Ok(c) = cmd.spawn() {
-            info!("Audio receiver using paplay (PulseAudio jitter-buffered 60ms)");
+            info!("Audio receiver using paplay (PulseAudio smooth 80ms clock-paced)");
             return Some(c);
         }
     }
@@ -416,33 +557,47 @@ fn spawn_audio_player() -> Option<tokio::process::Child> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
-    fn pcm_gain_and_mute_work_correctly() {
+    fn pcm_gain_ramping_and_mute_work_smoothly() {
         let mut pcm = Vec::new();
-        pcm.extend_from_slice(&1000i16.to_le_bytes());
-        pcm.extend_from_slice(&(-2000i16).to_le_bytes());
-        apply_pcm_s16le_gain(&mut pcm, false, 0.5);
-        assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 500);
-        assert_eq!(i16::from_le_bytes([pcm[2], pcm[3]]), -1000);
+        for _ in 0..4 {
+            pcm.extend_from_slice(&1000i16.to_le_bytes());
+            pcm.extend_from_slice(&(-2000i16).to_le_bytes());
+        }
+        let mut prev = 0.0f32;
+        apply_pcm_s16le_gain_ramped(&mut pcm, &mut prev, false, 1.0);
+        // First sample should be 25% (smooth ramp up from 0 -> 1 over 4 frames), last sample 100%
+        assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 250);
+        assert_eq!(i16::from_le_bytes([pcm[12], pcm[13]]), 1000);
+        assert!((prev - 1.0).abs() < 0.001);
 
         apply_pcm_s16le_gain(&mut pcm, true, 1.0);
-        assert_eq!(pcm, vec![0, 0, 0, 0]);
+        assert!(pcm.iter().all(|&b| b == 0));
     }
 
-    #[test]
-    fn jitter_buffer_primes_paces_and_caps_latency() {
-        let mut jb = AudioJitterBuffer::new(3, 6);
-        jb.push(vec![1; AUDIO_CHUNK_BYTES]);
-        assert!(jb.pop_paced().is_none(), "should wait until prebuffered");
-        jb.push(vec![2; AUDIO_CHUNK_BYTES]);
-        jb.push(vec![3; AUDIO_CHUNK_BYTES]);
-        assert_eq!(jb.pop_paced().unwrap()[0], 1);
-
-        // Overflowing caps queue cleanly
-        for i in 10..20u8 {
-            jb.push(vec![i; AUDIO_CHUNK_BYTES]);
+    #[tokio::test]
+    async fn loopback_tcp_opus_audio_streams_cleanly() {
+        if !command_exists("ffmpeg") {
+            return;
         }
-        assert!(jb.len() <= 6);
+        let ctrl = AudioControlState::default();
+        let mut rx = AudioReceiverHandle::start(0, ctrl.clone(), true)
+            .await
+            .expect("audio receiver starts");
+        let target: SocketAddr = format!("127.0.0.1:{}", rx.local_port).parse().unwrap();
+        let mut tx = AudioSenderHandle::start(target, true)
+            .await
+            .expect("audio sender starts");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !ctrl.is_active() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let active = ctrl.is_active();
+        tx.stop();
+        rx.stop();
+        assert!(active, "expected Opus audio loopback to activate smoothly");
     }
 }

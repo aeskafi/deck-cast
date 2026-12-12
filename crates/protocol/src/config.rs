@@ -90,6 +90,7 @@ pub enum ScalingMode {
     Fit,
     Fill,
     Native1to1,
+    Stretch,
 }
 
 impl ScalingMode {
@@ -98,6 +99,7 @@ impl ScalingMode {
             ScalingMode::Fit => "Fit",
             ScalingMode::Fill => "Fill",
             ScalingMode::Native1to1 => "1:1",
+            ScalingMode::Stretch => "Stretch",
         }
     }
 
@@ -105,7 +107,8 @@ impl ScalingMode {
         match self {
             ScalingMode::Fit => ScalingMode::Fill,
             ScalingMode::Fill => ScalingMode::Native1to1,
-            ScalingMode::Native1to1 => ScalingMode::Fit,
+            ScalingMode::Native1to1 => ScalingMode::Stretch,
+            ScalingMode::Stretch => ScalingMode::Fit,
         }
     }
 }
