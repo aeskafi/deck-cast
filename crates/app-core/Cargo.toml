@@ -1,0 +1,28 @@
+[package]
+name = "deckcast-app-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "deckcast-cli"
+path = "src/bin/deckcast_cli.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+deckcast-discovery = { path = "../discovery" }
+deckcast-display-manager = { path = "../display-manager" }
+deckcast-input-bridge = { path = "../input-bridge" }
+deckcast-media-engine = { path = "../media-engine" }
+deckcast-protocol = { path = "../protocol" }
+directories.workspace = true
+hostname.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=DeckCast
+GenericName=Network External Display
+Comment=Low-latency wireless and USB-C external display for SteamOS, Linux, Windows, and macOS
+Exec=deckcast
+Icon=deckcast
+Terminal=false
+Categories=Utility;AudioVideo;Network;
+Keywords=display;monitor;cast;screen;steamos;steamdeck;mirror;extend;
+StartupNotify=true

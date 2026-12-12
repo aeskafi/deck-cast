@@ -1,0 +1,27 @@
+[package]
+name = "deckcast-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "deckcast"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+deckcast-app-core = { path = "../crates/app-core" }
+deckcast-discovery = { path = "../crates/discovery" }
+deckcast-display-manager = { path = "../crates/display-manager" }
+deckcast-input-bridge = { path = "../crates/input-bridge" }
+deckcast-media-engine = { path = "../crates/media-engine" }
+deckcast-protocol = { path = "../crates/protocol" }
+eframe.workspace = true
+egui.workspace = true
+libc.workspace = true
+qrcode.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

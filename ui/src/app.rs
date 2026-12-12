@@ -1,0 +1,1028 @@
+use crate::diagnostics_modal::show_diagnostics_modal;
+use crate::gamepad::{GamepadAction, GamepadPoller};
+use crate::qr_modal::show_qr_modal;
+use crate::theme::{apply_theme, badge, card_frame, Palette};
+use crate::viewport::{render_receiver_viewport, ViewportState};
+use deckcast_app_core::{
+    AppSettings, HostConfig, HostHandle, HostState, ReceiverConnectParams, ReceiverHandle,
+    ReceiverState,
+};
+use deckcast_discovery::{
+    select_best_interface, DiscoveredDevice, DiscoveryService, LocalServiceAnnouncement,
+};
+use deckcast_display_manager::{create_display_manager, list_displays, DisplayInfo};
+use deckcast_media_engine::{
+    run_system_diagnostics, AudioControlState, DiagnosticReport, DiagnosticStatus, LatestFrameSlot,
+};
+use deckcast_protocol::{
+    generate_pin, AppMode, ConnectionUri, DisplayMode, QualityPreset, StreamStats, VideoCodec,
+};
+use egui::{Color32, RichText, ScrollArea};
+use std::sync::{Arc, RwLock};
+use tokio::runtime::Runtime;
+use tracing::{info, warn};
+
+pub struct DeckCastApp {
+    rt: Arc<Runtime>,
+    settings: AppSettings,
+    diagnostics: DiagnosticReport,
+    displays: Vec<DisplayInfo>,
+    supports_virtual_display: bool,
+    discovery: Option<DiscoveryService>,
+    host_handle: Option<HostHandle>,
+    receiver_handle: Option<ReceiverHandle>,
+    frame_slot: LatestFrameSlot,
+    audio_control: AudioControlState,
+    host_stats: Arc<RwLock<StreamStats>>,
+    rx_stats: Arc<RwLock<StreamStats>>,
+    current_pin: String,
+    manual_host_input: String,
+    manual_pin_input: String,
+    selected_device_idx: usize,
+    show_advanced: bool,
+    show_diagnostics: bool,
+    show_qr: bool,
+    status_toast: Option<(String, bool)>,
+    viewport: ViewportState,
+    gamepad: GamepadPoller,
+}
+
+impl DeckCastApp {
+    pub fn new(
+        rt: Arc<Runtime>,
+        initial_mode: Option<AppMode>,
+        auto_connect: Option<String>,
+        force_test_pattern: bool,
+        start_fullscreen: bool,
+    ) -> Self {
+        let mut settings = AppSettings::load();
+        if let Some(m) = initial_mode {
+            settings.mode = m;
+        }
+        if force_test_pattern {
+            settings.stream_config.use_test_pattern = true;
+        }
+
+        let diagnostics = run_system_diagnostics();
+        let displays = list_displays();
+        let supports_virtual_display = create_display_manager().supports_virtual_display();
+        let discovery = DiscoveryService::start(settings.device_id.clone()).ok();
+
+        let audio_control = AudioControlState::default();
+        audio_control.set_muted(settings.audio_muted);
+        audio_control.set_volume(settings.audio_volume);
+
+        let viewport = ViewportState {
+            is_fullscreen: start_fullscreen,
+            scaling_mode: settings.scaling_mode,
+            show_hud: settings.show_hud,
+            audio_muted: settings.audio_muted,
+            audio_volume: settings.audio_volume,
+            input_forwarding: settings.stream_config.input_forwarding_enabled,
+            ..ViewportState::default()
+        };
+
+        let mut app = Self {
+            rt,
+            current_pin: generate_pin(),
+            manual_host_input: settings.last_manual_host.clone(),
+            manual_pin_input: String::new(),
+            settings,
+            diagnostics,
+            displays,
+            supports_virtual_display,
+            discovery,
+            host_handle: None,
+            receiver_handle: None,
+            frame_slot: LatestFrameSlot::new(),
+            audio_control,
+            host_stats: Arc::new(RwLock::new(StreamStats::default())),
+            rx_stats: Arc::new(RwLock::new(StreamStats::default())),
+            selected_device_idx: 0,
+            show_advanced: false,
+            show_diagnostics: false,
+            show_qr: false,
+            status_toast: None,
+            viewport,
+            gamepad: GamepadPoller::new(),
+        };
+
+        if let Some(target) = auto_connect {
+            app.settings.mode = AppMode::Receiver;
+            app.manual_host_input = target;
+            app.connect_manual();
+        }
+
+        app
+    }
+
+    fn start_host(&mut self) {
+        self.stop_host();
+        let pin = if self.settings.pin_required {
+            Some(self.current_pin.clone())
+        } else {
+            None
+        };
+        let cfg = HostConfig {
+            device_id: self.settings.device_id.clone(),
+            device_name: self.settings.device_name.clone(),
+            bind_port: self.settings.control_port,
+            pin: pin.clone(),
+            allow_remote_input: self.settings.stream_config.input_forwarding_enabled,
+            force_test_pattern: self.settings.stream_config.use_test_pattern,
+        };
+        let diag = self.diagnostics.clone();
+        let stats = Arc::clone(&self.host_stats);
+        match self.rt.block_on(HostHandle::start(cfg, diag, stats)) {
+            Ok(handle) => {
+                let port = handle.bound_port;
+                if let Some(disc) = &self.discovery {
+                    let _ = disc.announce(&LocalServiceAnnouncement {
+                        device_id: self.settings.device_id.clone(),
+                        device_name: self.settings.device_name.clone(),
+                        os_label: self.diagnostics.os_name.clone(),
+                        mode: AppMode::Host,
+                        control_port: port,
+                        hw_encoder: self.diagnostics.best_hw_encoder_label(),
+                        pin_required: pin.is_some(),
+                    });
+                }
+                self.host_handle = Some(handle);
+                self.status_toast = Some((
+                    format!("Host active on port {port} — discoverable on local network"),
+                    false,
+                ));
+                info!("UI started Host on port {port}");
+            }
+            Err(e) => {
+                warn!("Host failed to start: {e}");
+                self.status_toast = Some((format!("Failed to start Host: {e}"), true));
+            }
+        }
+    }
+
+    fn stop_host(&mut self) {
+        if let Some(mut h) = self.host_handle.take() {
+            h.stop();
+        }
+        if let Some(disc) = &self.discovery {
+            disc.unannounce();
+        }
+    }
+
+    fn connect_to_host(&mut self, host: String, port: u16, pin: Option<String>) {
+        self.disconnect_receiver();
+        self.frame_slot.clear();
+        self.viewport.texture = None;
+        self.settings.last_manual_host = format!("{host}:{port}");
+        let _ = self.settings.save();
+
+        let params = ReceiverConnectParams {
+            device_id: self.settings.device_id.clone(),
+            device_name: self.settings.device_name.clone(),
+            host: host.clone(),
+            port,
+            pin,
+            stream_config: self.settings.stream_config.clone(),
+            headless_audio: false,
+        };
+        let diag = self.diagnostics.clone();
+        let slot = self.frame_slot.clone();
+        let stats = Arc::clone(&self.rx_stats);
+        let audio = self.audio_control.clone();
+
+        match self
+            .rt
+            .block_on(ReceiverHandle::connect(params, diag, slot, stats, audio))
+        {
+            Ok(handle) => {
+                self.receiver_handle = Some(handle);
+                self.status_toast = None;
+            }
+            Err(e) => {
+                self.status_toast = Some((format!("Connection failed ({host}:{port}): {e}"), true));
+            }
+        }
+    }
+
+    fn connect_manual(&mut self) {
+        let raw = self.manual_host_input.trim().to_string();
+        if raw.is_empty() {
+            self.status_toast = Some(("Enter a Host IP address or deckcast:// URI".into(), true));
+            return;
+        }
+        if raw.starts_with("deckcast://") {
+            match ConnectionUri::parse(&raw) {
+                Ok(uri) => {
+                    let pin = uri.pin.or_else(|| {
+                        let p = self.manual_pin_input.trim();
+                        if p.is_empty() { None } else { Some(p.to_string()) }
+                    });
+                    self.connect_to_host(uri.host, uri.port, pin);
+                }
+                Err(e) => {
+                    self.status_toast = Some((format!("Invalid DeckCast URI: {e}"), true));
+                }
+            }
+            return;
+        }
+
+        let (host, port) = if let Some((h, p)) = raw.rsplit_once(':') {
+            (h.to_string(), p.parse::<u16>().unwrap_or(self.settings.control_port))
+        } else {
+            (raw, self.settings.control_port)
+        };
+        let pin = if self.manual_pin_input.trim().is_empty() {
+            None
+        } else {
+            Some(self.manual_pin_input.trim().to_string())
+        };
+        self.connect_to_host(host, port, pin);
+    }
+
+    fn disconnect_receiver(&mut self) {
+        if let Some(mut rx) = self.receiver_handle.take() {
+            rx.disconnect();
+        }
+        self.frame_slot.clear();
+        self.viewport.texture = None;
+    }
+
+    fn host_connection_uri(&self) -> ConnectionUri {
+        let best_ip = select_best_interface()
+            .map(|i| i.ip.to_string())
+            .unwrap_or_else(|| "127.0.0.1".into());
+        let port = self
+            .host_handle
+            .as_ref()
+            .map(|h| h.bound_port)
+            .unwrap_or(self.settings.control_port);
+        ConnectionUri {
+            host: best_ip,
+            port,
+            pin: if self.settings.pin_required {
+                Some(self.current_pin.clone())
+            } else {
+                None
+            },
+            name: Some(self.settings.device_name.clone()),
+        }
+    }
+
+    fn handle_gamepad(&mut self, ctx: &egui::Context, discovered: &[DiscoveredDevice]) {
+        let actions = self.gamepad.poll_actions();
+        for act in actions {
+            match act {
+                GamepadAction::ToggleMode => {
+                    if self.receiver_handle.is_none() {
+                        self.settings.mode = match self.settings.mode {
+                            AppMode::Host => AppMode::Receiver,
+                            AppMode::Receiver => AppMode::Host,
+                        };
+                    }
+                }
+                GamepadAction::Up => {
+                    self.selected_device_idx = self.selected_device_idx.saturating_sub(1);
+                }
+                GamepadAction::Down => {
+                    if !discovered.is_empty() {
+                        self.selected_device_idx =
+                            (self.selected_device_idx + 1).min(discovered.len() - 1);
+                    }
+                }
+                GamepadAction::Confirm => {
+                    if self.settings.mode == AppMode::Host {
+                        if self.host_handle.is_none() {
+                            self.start_host();
+                        }
+                    } else if self.receiver_handle.is_none() {
+                        if let Some(dev) = discovered.get(self.selected_device_idx) {
+                            let pin = if self.manual_pin_input.trim().is_empty() {
+                                None
+                            } else {
+                                Some(self.manual_pin_input.trim().to_string())
+                            };
+                            self.connect_to_host(dev.ip.to_string(), dev.port, pin);
+                        }
+                    }
+                }
+                GamepadAction::Back => {
+                    if self.receiver_handle.is_some() {
+                        self.disconnect_receiver();
+                    } else if self.show_diagnostics {
+                        self.show_diagnostics = false;
+                    } else if self.show_qr {
+                        self.show_qr = false;
+                    }
+                }
+                GamepadAction::ToggleFullscreen => {
+                    self.viewport.is_fullscreen = !self.viewport.is_fullscreen;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                        self.viewport.is_fullscreen,
+                    ));
+                }
+                GamepadAction::ToggleHud => {
+                    self.viewport.show_hud = !self.viewport.show_hud;
+                }
+                GamepadAction::Left | GamepadAction::Right => {}
+            }
+        }
+    }
+}
+
+impl eframe::App for DeckCastApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let p = apply_theme(ctx, self.settings.dark_mode);
+        let discovered = self
+            .discovery
+            .as_ref()
+            .map(|d| d.list_devices())
+            .unwrap_or_default();
+
+        self.handle_gamepad(ctx, &discovered);
+
+        // If Receiver is actively streaming, show the dedicated low-latency full-window video viewport!
+        if let Some(rx_state) = self.receiver_handle.as_ref().map(|r| r.current_state()) {
+            if matches!(rx_state, ReceiverState::Streaming { .. }) {
+                let stats_snapshot = self
+                    .rx_stats
+                    .read()
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+                let vp_actions = render_receiver_viewport(
+                    ctx,
+                    &mut self.viewport,
+                    &self.frame_slot,
+                    &stats_snapshot,
+                    &rx_state,
+                    self.receiver_handle.as_ref(),
+                    p,
+                );
+                if vp_actions.toggle_fullscreen {
+                    self.viewport.is_fullscreen = !self.viewport.is_fullscreen;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                        self.viewport.is_fullscreen,
+                    ));
+                }
+                if vp_actions.audio_changed {
+                    self.settings.audio_muted = self.viewport.audio_muted;
+                    self.settings.audio_volume = self.viewport.audio_volume;
+                    if let Some(rx) = &self.receiver_handle {
+                        rx.set_audio(self.viewport.audio_muted, self.viewport.audio_volume);
+                    }
+                }
+                if vp_actions.disconnect_requested {
+                    if self.viewport.is_fullscreen {
+                        self.viewport.is_fullscreen = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                    }
+                    self.disconnect_receiver();
+                }
+                return;
+            }
+        }
+
+        // Top Header Bar
+        egui::TopBottomPanel::top("deckcast_header")
+            .frame(
+                egui::Frame::none()
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("●").color(p.accent).size(18.0));
+                    ui.label(RichText::new("DeckCast").strong().size(19.0));
+                    ui.add_space(16.0);
+
+                    // 3-Click Unified Mode Switcher
+                    let host_active = self.settings.mode == AppMode::Host;
+                    let host_btn = egui::Button::new(
+                        RichText::new("Share Screen (Host)")
+                            .color(if host_active { Color32::WHITE } else { p.text_muted })
+                            .strong(),
+                    )
+                    .fill(if host_active { p.accent } else { p.surface_elevated });
+                    if ui.add(host_btn).clicked() {
+                        self.settings.mode = AppMode::Host;
+                        let _ = self.settings.save();
+                    }
+
+                    let rx_active = self.settings.mode == AppMode::Receiver;
+                    let rx_btn = egui::Button::new(
+                        RichText::new("Use as Display (Receiver)")
+                            .color(if rx_active { Color32::WHITE } else { p.text_muted })
+                            .strong(),
+                    )
+                    .fill(if rx_active { p.accent } else { p.surface_elevated });
+                    if ui.add(rx_btn).clicked() {
+                        self.settings.mode = AppMode::Receiver;
+                        let _ = self.settings.save();
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let theme_lbl = if self.settings.dark_mode {
+                            "Light"
+                        } else {
+                            "Dark"
+                        };
+                        if ui.button(theme_lbl).clicked() {
+                            self.settings.dark_mode = !self.settings.dark_mode;
+                            let _ = self.settings.save();
+                        }
+                        if ui.button("Diagnostics").clicked() {
+                            self.show_diagnostics = true;
+                        }
+                        if self.gamepad.is_connected() {
+                            badge(ui, "Gamepad", p.ok);
+                        }
+                    });
+                });
+            });
+
+        // Bottom Smart Diagnostics Status Bar
+        egui::TopBottomPanel::bottom("deckcast_statusbar")
+            .frame(
+                egui::Frame::none()
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .inner_margin(egui::Margin::symmetric(16.0, 7.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let hw_ok = !self.diagnostics.working_hw_encoders.is_empty();
+                    badge(
+                        ui,
+                        &self.diagnostics.best_hw_encoder_label(),
+                        if hw_ok { p.ok } else { p.warn },
+                    );
+                    let cap_color = if self.diagnostics.pipewire_active {
+                        p.ok
+                    } else {
+                        p.warn
+                    };
+                    badge(
+                        ui,
+                        if self.diagnostics.pipewire_active {
+                            "PipeWire Active"
+                        } else {
+                            &self.diagnostics.session_type
+                        },
+                        cap_color,
+                    );
+                    if let Some(best_if) = select_best_interface() {
+                        let lbl = match best_if.speed_mbps {
+                            Some(s) => format!("{} • {} ({} Mbps)", best_if.kind.label(), best_if.ip, s),
+                            None => format!("{} • {}", best_if.kind.label(), best_if.ip),
+                        };
+                        badge(ui, &lbl, p.accent);
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("View Full Diagnostics").clicked() {
+                            self.show_diagnostics = true;
+                        }
+                        let warns = self
+                            .diagnostics
+                            .checks
+                            .iter()
+                            .filter(|c| c.status != DiagnosticStatus::Ok)
+                            .count();
+                        if warns > 0 {
+                            ui.label(
+                                RichText::new(format!("{warns} notice(s)"))
+                                    .small()
+                                    .color(p.warn),
+                            );
+                        }
+                    });
+                });
+            });
+
+        // Main Workspace
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if let Some((msg, is_err)) = &self.status_toast {
+                let col = if *is_err { p.danger } else { p.ok };
+                egui::Frame::none()
+                    .fill(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28))
+                    .stroke(egui::Stroke::new(1.0, col))
+                    .rounding(egui::Rounding::same(8.0))
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(msg).color(col).strong());
+                        });
+                    });
+                ui.add_space(8.0);
+            }
+
+            ScrollArea::vertical().show(ui, |ui| {
+                match self.settings.mode {
+                    AppMode::Host => self.render_host_view(ui, p),
+                    AppMode::Receiver => self.render_receiver_view(ui, &discovered, p),
+                }
+            });
+        });
+
+        // Modals
+        let diag_act =
+            show_diagnostics_modal(ctx, &mut self.show_diagnostics, &self.diagnostics, p);
+        if diag_act.rerun_requested {
+            self.diagnostics = run_system_diagnostics();
+            self.displays = list_displays();
+            self.supports_virtual_display = create_display_manager().supports_virtual_display();
+        }
+
+        let uri = self.host_connection_uri();
+        show_qr_modal(ctx, &mut self.show_qr, &uri, p);
+
+        // Keep mDNS device list & Host telemetry smoothly refreshed
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+    }
+}
+
+impl DeckCastApp {
+    fn render_host_view(&mut self, ui: &mut egui::Ui, p: Palette) {
+        ui.columns(2, |cols| {
+            // Left Column: Host Status + Primary CTA + Pairing PIN/QR
+            cols[0].vertical(|ui| {
+                card_frame(p).show(ui, |ui| {
+                    ui.label(RichText::new("Share This Screen (Host)").heading().strong());
+                    ui.label(
+                        RichText::new(
+                            "Advertise this device over mDNS so any DeckCast Receiver can connect in one click.",
+                        )
+                        .color(p.text_muted),
+                    );
+                    ui.add_space(12.0);
+
+                    let state = self
+                        .host_handle
+                        .as_ref()
+                        .map(|h| h.current_state())
+                        .unwrap_or(HostState::Idle);
+
+                    match &state {
+                        HostState::Idle => {
+                            let start_btn = egui::Button::new(
+                                RichText::new("Start Sharing Screen")
+                                    .size(16.0)
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .min_size(egui::vec2(220.0, 44.0))
+                            .fill(p.accent);
+                            if ui.add(start_btn).clicked() {
+                                self.start_host();
+                            }
+                        }
+                        HostState::Listening { port } => {
+                            ui.horizontal(|ui| {
+                                badge(ui, "LISTENING", p.ok);
+                                ui.label(format!("Waiting for Receiver on TCP :{port}"));
+                            });
+                            ui.add_space(10.0);
+                            let stop_btn = egui::Button::new(
+                                RichText::new("Stop Sharing").color(Color32::WHITE).strong(),
+                            )
+                            .fill(p.danger);
+                            if ui.add(stop_btn).clicked() {
+                                self.stop_host();
+                            }
+                        }
+                        HostState::Streaming {
+                            peer_name,
+                            peer_ip,
+                            encoder_name,
+                            hw_accelerated,
+                            display_mode,
+                            fallback_notice,
+                        } => {
+                            ui.horizontal(|ui| {
+                                badge(ui, "LIVE STREAMING", p.ok);
+                                ui.label(
+                                    RichText::new(format!("Connected to {peer_name} ({peer_ip})"))
+                                        .strong(),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            if let Ok(st) = self.host_stats.read() {
+                                ui.horizontal(|ui| {
+                                    badge(ui, &format!("{:.1} FPS", st.fps), p.ok);
+                                    badge(ui, &format!("{:.1} Mbps", st.bitrate_mbps), p.accent);
+                                    badge(
+                                        ui,
+                                        encoder_name,
+                                        if *hw_accelerated { p.ok } else { p.warn },
+                                    );
+                                    badge(
+                                        ui,
+                                        match display_mode {
+                                            DisplayMode::Mirror => "Mirror",
+                                            DisplayMode::Extend => "Extended",
+                                        },
+                                        p.accent,
+                                    );
+                                });
+                            }
+                            if let Some(notice) = fallback_notice {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(notice).color(p.warn).size(12.5));
+                            }
+                            ui.add_space(10.0);
+                            let stop_btn = egui::Button::new(
+                                RichText::new("Disconnect & Stop").color(Color32::WHITE).strong(),
+                            )
+                            .fill(p.danger);
+                            if ui.add(stop_btn).clicked() {
+                                self.stop_host();
+                            }
+                        }
+                        HostState::Error(err) => {
+                            ui.label(RichText::new(err).color(p.danger));
+                            if ui.button("Retry").clicked() {
+                                self.start_host();
+                            }
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                // Pairing PIN & QR Code Card
+                card_frame(p).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Pairing & Security").strong().size(16.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Show QR Code").clicked() {
+                                self.show_qr = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    if ui
+                        .checkbox(
+                            &mut self.settings.pin_required,
+                            "Require 6-digit Pairing PIN (recommended)",
+                        )
+                        .changed()
+                    {
+                        let _ = self.settings.save();
+                    }
+
+                    if self.settings.pin_required {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&self.current_pin)
+                                    .monospace()
+                                    .size(28.0)
+                                    .strong()
+                                    .color(p.accent),
+                            );
+                            ui.add_space(8.0);
+                            if ui.button("New PIN").clicked() {
+                                self.current_pin = generate_pin();
+                            }
+                        });
+                    }
+                    ui.add_space(6.0);
+                    let uri = self.host_connection_uri();
+                    ui.label(
+                        RichText::new(format!("Manual Connect: {}:{}", uri.host, uri.port))
+                            .monospace()
+                            .color(p.text_muted),
+                    );
+                });
+            });
+
+            // Right Column: Host Options & Displays
+            cols[1].vertical(|ui| {
+                card_frame(p).show(ui, |ui| {
+                    ui.label(RichText::new("Host Options").strong().size(16.0));
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label("Device Name:");
+                        if ui.text_edit_singleline(&mut self.settings.device_name).changed() {
+                            let _ = self.settings.save();
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    ui.checkbox(
+                        &mut self.settings.stream_config.input_forwarding_enabled,
+                        "Allow Receiver to control Host mouse & keyboard",
+                    );
+                    if !self.diagnostics.uinput_writable {
+                        ui.label(
+                            RichText::new("Tip: Open Diagnostics for /dev/uinput setup instructions.")
+                                .small()
+                                .color(p.warn),
+                        );
+                    }
+                    ui.checkbox(
+                        &mut self.settings.stream_config.use_test_pattern,
+                        "Use Synthetic Test Pattern (for latency/network testing)",
+                    );
+                });
+
+                ui.add_space(10.0);
+
+                card_frame(p).show(ui, |ui| {
+                    ui.label(RichText::new("Detected Host Displays").strong().size(16.0));
+                    ui.add_space(6.0);
+                    for d in &self.displays {
+                        ui.horizontal(|ui| {
+                            badge(
+                                ui,
+                                if d.primary { "PRIMARY" } else { "DISPLAY" },
+                                if d.primary { p.accent } else { p.text_muted },
+                            );
+                            ui.label(RichText::new(&d.name).strong());
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}×{} @ {}Hz (+{},+{})",
+                                    d.width, d.height, d.refresh_hz, d.x, d.y
+                                ))
+                                .monospace()
+                                .color(p.text_muted),
+                            );
+                        });
+                    }
+                    ui.add_space(6.0);
+                    if self.supports_virtual_display {
+                        badge(ui, "Extended Virtual Display Supported", p.ok);
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Note: Extended Virtual Display will gracefully degrade to Mirror Mode in this compositor session.",
+                            )
+                            .small()
+                            .color(p.warn),
+                        );
+                    }
+                });
+            });
+        });
+    }
+
+    fn render_receiver_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        discovered: &[DiscoveredDevice],
+        p: Palette,
+    ) {
+        ui.columns(2, |cols| {
+            // Left Column: Discovered Devices + Manual Connect
+            cols[0].vertical(|ui| {
+                card_frame(p).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Discovered Hosts (mDNS)").heading().strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            badge(ui, &format!("{} online", discovered.len()), p.accent);
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    if discovered.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "Searching local network for _deckcast._tcp.local...\nStart DeckCast in Host mode on your Steam Deck or laptop, or connect manually below.",
+                            )
+                            .color(p.text_muted),
+                        );
+                    } else {
+                        let mut connect_req: Option<(String, u16)> = None;
+                        for (idx, dev) in discovered.iter().enumerate() {
+                            let is_sel = idx == self.selected_device_idx;
+                            egui::Frame::none()
+                                .fill(if is_sel {
+                                    p.surface_elevated
+                                } else {
+                                    p.bg
+                                })
+                                .stroke(egui::Stroke::new(
+                                    if is_sel { 1.5 } else { 1.0 },
+                                    if is_sel { p.accent } else { p.border },
+                                ))
+                                .rounding(egui::Rounding::same(8.0))
+                                .inner_margin(egui::Margin::same(10.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new(&dev.device_name).strong().size(15.5));
+                                                badge(ui, dev.interface_kind.label(), p.ok);
+                                                if dev.pin_required {
+                                                    badge(ui, "PIN", p.warn);
+                                                }
+                                            });
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}:{} • {} • {}",
+                                                    dev.ip, dev.port, dev.os_label, dev.hw_encoder
+                                                ))
+                                                .small()
+                                                .color(p.text_muted),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let btn = egui::Button::new(
+                                                    RichText::new("Connect").color(Color32::WHITE).strong(),
+                                                )
+                                                .fill(p.accent);
+                                                if ui.add(btn).clicked() {
+                                                    self.selected_device_idx = idx;
+                                                    connect_req = Some((dev.ip.to_string(), dev.port));
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                        if let Some((ip, port)) = connect_req {
+                            let pin = if self.manual_pin_input.trim().is_empty() {
+                                None
+                            } else {
+                                Some(self.manual_pin_input.trim().to_string())
+                            };
+                            self.connect_to_host(ip, port, pin);
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                // Manual IP / Port / Pairing URI
+                card_frame(p).show(ui, |ui| {
+                    ui.label(RichText::new("Manual Connect / Pairing PIN").strong().size(16.0));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Host IP / URI:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.manual_host_input)
+                                .hint_text("192.168.1.42:53317 or deckcast://connect?...")
+                                .desired_width(240.0),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("6-Digit PIN:   ");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.manual_pin_input)
+                                .hint_text("Optional if Host PIN disabled")
+                                .desired_width(140.0),
+                        );
+                        let btn = egui::Button::new(
+                            RichText::new("Connect").color(Color32::WHITE).strong(),
+                        )
+                        .fill(p.accent);
+                        if ui.add(btn).clicked() {
+                            self.connect_manual();
+                        }
+                    });
+                });
+            });
+
+            // Right Column: Display Mode, Quality Presets & Advanced Drawer
+            cols[1].vertical(|ui| {
+                card_frame(p).show(ui, |ui| {
+                    ui.label(RichText::new("Display Mode & Quality Presets").strong().size(16.0));
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label("Display Mode:");
+                        if ui
+                            .selectable_label(
+                                self.settings.stream_config.display_mode == DisplayMode::Mirror,
+                                "Mirror Screen",
+                            )
+                            .clicked()
+                        {
+                            self.settings.stream_config.display_mode = DisplayMode::Mirror;
+                            let _ = self.settings.save();
+                        }
+                        if ui
+                            .selectable_label(
+                                self.settings.stream_config.display_mode == DisplayMode::Extend,
+                                "Extended Second Display",
+                            )
+                            .clicked()
+                        {
+                            self.settings.stream_config.display_mode = DisplayMode::Extend;
+                            let _ = self.settings.save();
+                        }
+                    });
+
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Quality Preset:").strong());
+                    ui.add_space(4.0);
+                    for preset in [
+                        QualityPreset::Gaming,
+                        QualityPreset::Balanced,
+                        QualityPreset::DesktopCoding,
+                    ] {
+                        let selected = self.settings.stream_config.preset == preset;
+                        let btn = egui::Button::new(
+                            RichText::new(preset.label()).color(if selected {
+                                Color32::WHITE
+                            } else {
+                                p.text_primary
+                            }),
+                        )
+                        .min_size(egui::vec2(ui.available_width(), 34.0))
+                        .fill(if selected { p.accent } else { p.surface_elevated });
+                        if ui.add(btn).clicked() {
+                            preset.apply_to(&mut self.settings.stream_config);
+                            let _ = self.settings.save();
+                        }
+                        ui.add_space(4.0);
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(
+                            &mut self.settings.stream_config.audio_enabled,
+                            "Stream System Audio",
+                        );
+                        ui.checkbox(
+                            &mut self.settings.stream_config.input_forwarding_enabled,
+                            "Enable Remote Mouse/KB",
+                        );
+                    });
+
+                    ui.add_space(6.0);
+                    let adv_lbl = if self.show_advanced {
+                        "▾ Advanced Video Settings"
+                    } else {
+                        "▸ Advanced Video Settings"
+                    };
+                    if ui.button(adv_lbl).clicked() {
+                        self.show_advanced = !self.show_advanced;
+                    }
+
+                    if self.show_advanced {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Resolution:");
+                            for (w, h, lbl) in [
+                                (1280, 800, "1280×800"),
+                                (1920, 1080, "1080p"),
+                                (2560, 1440, "1440p"),
+                            ] {
+                                let act = self.settings.stream_config.width == w
+                                    && self.settings.stream_config.height == h;
+                                if ui.selectable_label(act, lbl).clicked() {
+                                    self.settings.stream_config.width = w;
+                                    self.settings.stream_config.height = h;
+                                    self.settings.stream_config.preset = QualityPreset::Custom;
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("FPS:");
+                            for fps in [30u32, 60, 90] {
+                                if ui
+                                    .selectable_label(
+                                        self.settings.stream_config.fps == fps,
+                                        format!("{fps}"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.settings.stream_config.fps = fps;
+                                    self.settings.stream_config.preset = QualityPreset::Custom;
+                                }
+                            }
+                            ui.separator();
+                            ui.label("Codec:");
+                            for c in [VideoCodec::H264, VideoCodec::Hevc] {
+                                if ui
+                                    .selectable_label(
+                                        self.settings.stream_config.codec == c,
+                                        c.display_name(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.settings.stream_config.codec = c;
+                                    self.settings.stream_config.preset = QualityPreset::Custom;
+                                }
+                            }
+                        });
+                        ui.add(
+                            egui::Slider::new(
+                                &mut self.settings.stream_config.bitrate_kbps,
+                                2_000..=80_000,
+                            )
+                            .text("Bitrate (kbps)"),
+                        );
+                    }
+                });
+            });
+        });
+    }
+}

@@ -1,0 +1,127 @@
+name: Multi-Platform Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Linux (.deb & SteamOS .AppImage)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev ffmpeg file fuse libfuse2 libx11-dev libgl-dev
+      - name: Download appimagetool
+        run: |
+          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
+      - name: Build release binaries
+        run: cargo build --release --workspace
+      - name: Package .deb and .AppImage
+        env:
+          DECKCAST_VERSION: ${{ github.ref_name }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          VER="${DECKCAST_VERSION#v}"
+          DECKCAST_VERSION="$VER" bash packaging/deb/build-deb.sh
+          DECKCAST_VERSION="$VER" bash packaging/appimage/build-appimage.sh
+          cp packaging/steamos/install-steamos.sh packaging/steamos/add-to-steam.py dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: dist/*
+
+  build-windows:
+    name: Windows (.exe & .msi)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release --workspace
+      - name: Package Windows ZIP & MSI
+        shell: pwsh
+        run: |
+          $ver = ("${{ github.ref_name }}" -replace '^v','')
+          if (-not $ver) { $ver = "0.1.0" }
+          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
+          Copy-Item target/release/deckcast.exe dist/stage/
+          Copy-Item target/release/deckcast-cli.exe dist/stage/
+          Copy-Item README.md dist/stage/
+          Compress-Archive -Path dist/stage/* -DestinationPath "dist/DeckCast-$ver-windows-x86_64.zip" -Force
+          Copy-Item target/release/deckcast.exe "dist/DeckCast-$ver-windows-x86_64.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            dist/*.zip
+            dist/*.exe
+
+  build-macos:
+    name: macOS (.dmg)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release --workspace
+      - name: Create macOS .app bundle and .dmg
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          VER="${VER:-0.1.0}"
+          APP="dist/DeckCast.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp target/release/deckcast "$APP/Contents/MacOS/deckcast"
+          cp target/release/deckcast-cli "$APP/Contents/MacOS/deckcast-cli"
+          cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>DeckCast</string>
+            <key>CFBundleIdentifier</key><string>dev.deckcast.app</string>
+            <key>CFBundleVersion</key><string>${VER}</string>
+            <key>CFBundleShortVersionString</key><string>${VER}</string>
+            <key>CFBundleExecutable</key><string>deckcast</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          hdiutil create -volname "DeckCast ${VER}" -srcfolder "$APP" -ov -format UDZO "dist/DeckCast-${VER}-macos-arm64.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts
+          path: dist/*.dmg
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-files
+          sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-files/*

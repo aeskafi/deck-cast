@@ -1,0 +1,17 @@
+[package]
+name = "deckcast-discovery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+deckcast-protocol = { path = "../protocol" }
+hostname.workspace = true
+if-addrs.workspace = true
+mdns-sd.workspace = true
+qrcode.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
