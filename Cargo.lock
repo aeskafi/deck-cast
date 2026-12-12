@@ -532,7 +532,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "deckcast-app-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "deckcast-discovery"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "deckcast-protocol",
  "hostname",
@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "deckcast-display-manager"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "deckcast-protocol",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "deckcast-input-bridge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "deckcast-protocol",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "deckcast-media-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "deckcast-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "hex",
@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "deckcast-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",

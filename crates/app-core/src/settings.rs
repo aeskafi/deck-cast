@@ -62,7 +62,12 @@ impl AppSettings {
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(bytes) = std::fs::read(&path) {
-            if let Ok(cfg) = serde_json::from_slice::<Self>(&bytes) {
+            if let Ok(mut cfg) = serde_json::from_slice::<Self>(&bytes) {
+                // Migrate legacy v0.1.0 port 53317 (collides with LocalSend) to 54717
+                if cfg.control_port == 53317 {
+                    cfg.control_port = DEFAULT_CONTROL_PORT;
+                    let _ = cfg.save();
+                }
                 return cfg;
             }
         }

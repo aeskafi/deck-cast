@@ -48,15 +48,40 @@ pub struct HostHandle {
     stop_tx: Option<oneshot::Sender<()>>,
 }
 
+async fn bind_with_fallback(preferred_port: u16) -> Result<TcpListener> {
+    if preferred_port == 0 {
+        return TcpListener::bind("0.0.0.0:0")
+            .await
+            .context("failed to bind ephemeral Host TCP control port");
+    }
+    match TcpListener::bind(format!("0.0.0.0:{preferred_port}")).await {
+        Ok(l) => Ok(l),
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+            warn!("TCP port {preferred_port} is already in use; scanning for next free port...");
+            for offset in 1..=20u16 {
+                let candidate = preferred_port.saturating_add(offset);
+                if let Ok(l) = TcpListener::bind(format!("0.0.0.0:{candidate}")).await {
+                    info!("Bound DeckCast Host to fallback TCP port {candidate}");
+                    return Ok(l);
+                }
+            }
+            TcpListener::bind("0.0.0.0:0")
+                .await
+                .with_context(|| format!("port {preferred_port} in use and fallback bind failed"))
+        }
+        Err(err) => Err(err).with_context(|| {
+            format!("failed to bind Host TCP control port {preferred_port}")
+        }),
+    }
+}
+
 impl HostHandle {
     pub async fn start(
         config: HostConfig,
         diag: DiagnosticReport,
         stats: Arc<RwLock<StreamStats>>,
     ) -> Result<Self> {
-        let listener = TcpListener::bind(format!("0.0.0.0:{}", config.bind_port))
-            .await
-            .with_context(|| format!("failed to bind Host TCP control port {}", config.bind_port))?;
+        let listener = bind_with_fallback(config.bind_port).await?;
         let bound_port = listener.local_addr()?.port();
 
         let state = Arc::new(RwLock::new(HostState::Listening { port: bound_port }));
@@ -362,4 +387,19 @@ async fn handle_client_session(
         *s = HostState::Listening { port: bound_port };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bind_with_fallback_recovers_when_port_already_in_use() {
+        let blocker = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let busy_port = blocker.local_addr().unwrap().port();
+        let fallback = bind_with_fallback(busy_port).await.unwrap();
+        let actual_port = fallback.local_addr().unwrap().port();
+        assert_ne!(actual_port, busy_port);
+        drop(blocker);
+    }
 }

@@ -155,8 +155,8 @@ impl DeckCastApp {
                 info!("UI started Host on port {port}");
             }
             Err(e) => {
-                warn!("Host failed to start: {e}");
-                self.status_toast = Some((format!("Failed to start Host: {e}"), true));
+                warn!("Host failed to start: {e:#}");
+                self.status_toast = Some((format!("Failed to start Host: {e:#}"), true));
             }
         }
     }
@@ -200,7 +200,7 @@ impl DeckCastApp {
                 self.status_toast = None;
             }
             Err(e) => {
-                self.status_toast = Some((format!("Connection failed ({host}:{port}): {e}"), true));
+                self.status_toast = Some((format!("Connection failed ({host}:{port}): {e:#}"), true));
             }
         }
     }
@@ -866,7 +866,7 @@ impl DeckCastApp {
                         ui.label("Host IP / URI:");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.manual_host_input)
-                                .hint_text("192.168.1.42:53317 or deckcast://connect?...")
+                                .hint_text("192.168.1.42:54717 or deckcast://connect?...")
                                 .desired_width(240.0),
                         );
                     });

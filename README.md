@@ -86,7 +86,7 @@ deckcast-cli --diagnostics
 deckcast-cli --host --pin 123456 --test-pattern
 
 # 3. Terminal 2: Connect Receiver for 5 seconds and print real-time FPS/latency/bitrate
-deckcast-cli --receiver 127.0.0.1:53317 --pin 123456 --preset gaming --duration-secs 5
+deckcast-cli --receiver 127.0.0.1:54717 --pin 123456 --preset gaming --duration-secs 5
 ```
 
 ---
@@ -122,7 +122,7 @@ Tagging a release (`git tag v0.1.0 && git push origin v0.1.0`) triggers [`.githu
 
 | Symptom | Fix |
 |---|---|
-| **Device doesn't appear in mDNS list** | Allow ports in firewall (`ufw` / `firewalld`): `5353/udp` (mDNS), `53317/tcp` (Control), `53318:53319/udp` (Video & Audio). You can always connect directly via **Manual Connect** (`<IP>:53317`) or **QR Code**. |
+| **Device doesn't appear in mDNS list** | Allow ports in firewall (`ufw` / `firewalld`): `5353/udp` (mDNS), `54717/tcp` (Control), `54718:54719/udp` (Video & Audio). You can always connect directly via **Manual Connect** (`<IP>:54717`) or **QR Code**. |
 | **Diagnostics shows Software fallback instead of VA-API** | Run `vainfo` to verify your GPU driver. On Debian: `sudo apt install mesa-va-drivers intel-media-va-driver && sudo usermod -aG render,video $USER` then re-login. DeckCast automatically detects CQP-only vs CBR/VBR VA-API drivers. |
 | **Wayland screen capture prompt doesn't appear** | Ensure `xdg-desktop-portal` + `xdg-desktop-portal-kde` (or `-gtk`) and `pipewire` are running, and `gstreamer1.0-pipewire` is installed. To force XWayland/X11 capture, launch with `DECKCAST_FORCE_X11=1 deckcast`. |
 | **Remote mouse/keyboard forwarding inactive on Host** | Enable **Allow Receiver to control Host mouse & keyboard** on Host and grant `/dev/uinput` access on Debian: `sudo usermod -aG input $USER` and `echo 'KERNEL=="uinput", MODE="0660", GROUP="input"' \| sudo tee /etc/udev/rules.d/99-deckcast-uinput.rules && sudo udevadm control --reload-rules`. |
