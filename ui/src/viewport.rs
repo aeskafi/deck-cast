@@ -120,11 +120,22 @@ pub fn render_receiver_viewport(
             if let Some(tex) = &vp.texture {
                 ui.painter().image(tex.id(), draw_rect, uv_rect, Color32::WHITE);
             } else {
+                let host_label = match rx_state {
+                    ReceiverState::Streaming {
+                        host_name,
+                        encoder_name,
+                        decoder_name,
+                        ..
+                    } => format!(
+                        "Connected to {host_name} ({encoder_name} -> {decoder_name})\nWaiting for first video keyframe...\n\n• If Host is on Wayland/SteamOS, approve the 'Share Screen' prompt on the Host\n• Ensure firewall allows UDP port 54718 on this Receiver\n• Or toggle 'Synthetic Test Pattern' on Host to verify network link"
+                    ),
+                    _ => "Waiting for first keyframe from Host...".to_string(),
+                };
                 ui.painter().text(
                     avail.center(),
                     egui::Align2::CENTER_CENTER,
-                    "Waiting for first keyframe from Host...",
-                    egui::FontId::proportional(18.0),
+                    host_label,
+                    egui::FontId::proportional(16.0),
                     p.text_muted,
                 );
             }

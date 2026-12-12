@@ -169,6 +169,74 @@ fn probe_vaapi_bitrate_mode(encoder: &str, vaapi_node: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Actually test-decode a 1-frame H.264 stream to RGBA with the requested hwaccel
+/// so Receivers never get stuck on a black screen due to missing decode profiles.
+fn probe_decoder_works(hwaccel: &str, vaapi_node: Option<&str>) -> bool {
+    let sample = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=64x64:r=15:d=0.1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-frames:v",
+            "2",
+            "-f",
+            "h264",
+            "pipe:1",
+        ])
+        .output();
+    let Ok(sample_out) = sample else {
+        return false;
+    };
+    if !sample_out.status.success() || sample_out.stdout.is_empty() {
+        return false;
+    }
+
+    let mut dec = Command::new("ffmpeg");
+    dec.args(["-hide_banner", "-loglevel", "error", "-hwaccel", hwaccel]);
+    if hwaccel == "vaapi" {
+        let Some(node) = vaapi_node else {
+            return false;
+        };
+        dec.args(["-hwaccel_device", node]);
+    }
+    dec.args([
+        "-f",
+        "h264",
+        "-i",
+        "pipe:0",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-frames:v",
+        "1",
+        "pipe:1",
+    ])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+
+    let Ok(mut child) = dec.spawn() else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(&sample_out.stdout);
+    }
+    child
+        .wait_with_output()
+        .map(|o| o.status.success() && o.stdout.len() >= 64 * 64 * 4)
+        .unwrap_or(false)
+}
+
 /// Actually test-encode a 64x64 frame so broken drivers or headless sandboxes degrade cleanly.
 fn probe_encoder_works(encoder: &str, vaapi_node: Option<&str>) -> bool {
     let mut cmd = Command::new("ffmpeg");
@@ -309,7 +377,9 @@ pub fn run_system_diagnostics() -> DiagnosticReport {
                 if accel == "vaapi" && vaapi_render_node.is_none() {
                     continue;
                 }
-                working_hw_decoders.push(accel.to_string());
+                if probe_decoder_works(accel, vaapi_render_node.as_deref()) {
+                    working_hw_decoders.push(accel.to_string());
+                }
             }
         }
     }

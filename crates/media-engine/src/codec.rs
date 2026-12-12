@@ -232,17 +232,14 @@ pub struct DecoderSelection {
 }
 
 pub fn select_decoder(codec: VideoCodec, diag: &DiagnosticReport) -> DecoderSelection {
-    // Only engage hardware decode when both hwaccel and a verified working HW path exist.
-    if !diag.working_hw_encoders.is_empty() {
-        for accel in ["vaapi", "cuda", "videotoolbox", "d3d11va", "dxva2", "qsv"] {
-            if diag.working_hw_decoders.iter().any(|d| d == accel) {
-                return DecoderSelection {
-                    hwaccel: Some(accel.to_string()),
-                    vaapi_node: diag.vaapi_render_node.clone(),
-                    hw_accelerated: true,
-                    display_label: format!("{} {} (HW)", codec.display_name(), accel.to_uppercase()),
-                };
-            }
+    for accel in ["vaapi", "cuda", "videotoolbox", "d3d11va", "dxva2", "qsv"] {
+        if diag.working_hw_decoders.iter().any(|d| d == accel) {
+            return DecoderSelection {
+                hwaccel: Some(accel.to_string()),
+                vaapi_node: diag.vaapi_render_node.clone(),
+                hw_accelerated: true,
+                display_label: format!("{} {} (HW)", codec.display_name(), accel.to_uppercase()),
+            };
         }
     }
 

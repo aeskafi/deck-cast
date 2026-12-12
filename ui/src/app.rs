@@ -38,6 +38,9 @@ pub struct DeckCastApp {
     current_pin: String,
     manual_host_input: String,
     manual_pin_input: String,
+    pending_pin_target: Option<(String, String, u16)>,
+    pin_modal_input: String,
+    pin_modal_error: Option<String>,
     selected_device_idx: usize,
     show_advanced: bool,
     show_diagnostics: bool,
@@ -87,6 +90,9 @@ impl DeckCastApp {
             current_pin: generate_pin(),
             manual_host_input: settings.last_manual_host.clone(),
             manual_pin_input: String::new(),
+            pending_pin_target: None,
+            pin_modal_input: String::new(),
+            pin_modal_error: None,
             settings,
             diagnostics,
             displays,
@@ -110,7 +116,7 @@ impl DeckCastApp {
         if let Some(target) = auto_connect {
             app.settings.mode = AppMode::Receiver;
             app.manual_host_input = target;
-            app.connect_manual();
+            app.connect_manual(&[]);
         }
 
         app
@@ -170,7 +176,7 @@ impl DeckCastApp {
         }
     }
 
-    fn connect_to_host(&mut self, host: String, port: u16, pin: Option<String>) {
+    fn connect_to_host(&mut self, host: String, port: u16, pin: Option<String>) -> bool {
         self.disconnect_receiver();
         self.frame_slot.clear();
         self.viewport.texture = None;
@@ -198,16 +204,40 @@ impl DeckCastApp {
             Ok(handle) => {
                 self.receiver_handle = Some(handle);
                 self.status_toast = None;
+                self.pending_pin_target = None;
+                self.pin_modal_error = None;
+                true
             }
             Err(e) => {
-                self.status_toast = Some((format!("Connection failed ({host}:{port}): {e:#}"), true));
+                let msg = format!("Connection failed ({host}:{port}): {e:#}");
+                self.status_toast = Some((msg.clone(), true));
+                if self.pending_pin_target.is_some() {
+                    self.pin_modal_error = Some(msg);
+                }
+                false
             }
         }
     }
 
-    fn connect_manual(&mut self) {
+    fn connect_manual(&mut self, discovered: &[DiscoveredDevice]) {
         let raw = self.manual_host_input.trim().to_string();
         if raw.is_empty() {
+            // If user left Host IP blank but typed a PIN while a discovered host is online, connect to it!
+            if let Some(dev) = discovered.get(self.selected_device_idx).or_else(|| discovered.first()) {
+                let pin = if self.manual_pin_input.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.manual_pin_input.trim().to_string())
+                };
+                if dev.pin_required && pin.is_none() {
+                    self.pending_pin_target = Some((dev.device_name.clone(), dev.ip.to_string(), dev.port));
+                    self.pin_modal_input.clear();
+                    self.pin_modal_error = None;
+                } else {
+                    self.connect_to_host(dev.ip.to_string(), dev.port, pin);
+                }
+                return;
+            }
             self.status_toast = Some(("Enter a Host IP address or deckcast:// URI".into(), true));
             return;
         }
@@ -536,6 +566,7 @@ impl eframe::App for DeckCastApp {
 
         let uri = self.host_connection_uri();
         show_qr_modal(ctx, &mut self.show_qr, &uri, p);
+        self.render_pin_prompt_modal(ctx, p);
 
         // Keep mDNS device list & Host telemetry smoothly refreshed
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
@@ -669,6 +700,9 @@ impl DeckCastApp {
                         .changed()
                     {
                         let _ = self.settings.save();
+                        if self.host_handle.is_some() {
+                            self.start_host();
+                        }
                     }
 
                     if self.settings.pin_required {
@@ -684,6 +718,9 @@ impl DeckCastApp {
                             ui.add_space(8.0);
                             if ui.button("New PIN").clicked() {
                                 self.current_pin = generate_pin();
+                                if self.host_handle.is_some() {
+                                    self.start_host();
+                                }
                             }
                         });
                     }
@@ -722,10 +759,16 @@ impl DeckCastApp {
                                 .color(p.warn),
                         );
                     }
-                    ui.checkbox(
-                        &mut self.settings.stream_config.use_test_pattern,
-                        "Use Synthetic Test Pattern (for latency/network testing)",
-                    );
+                    if ui
+                        .checkbox(
+                            &mut self.settings.stream_config.use_test_pattern,
+                            "Use Synthetic Test Pattern (for latency/network testing)",
+                        )
+                        .changed()
+                        && self.host_handle.is_some()
+                    {
+                        self.start_host();
+                    }
                 });
 
                 ui.add_space(10.0);
@@ -794,7 +837,7 @@ impl DeckCastApp {
                             .color(p.text_muted),
                         );
                     } else {
-                        let mut connect_req: Option<(String, u16)> = None;
+                        let mut connect_req: Option<(String, String, u16, bool)> = None;
                         for (idx, dev) in discovered.iter().enumerate() {
                             let is_sel = idx == self.selected_device_idx;
                             egui::Frame::none()
@@ -837,7 +880,12 @@ impl DeckCastApp {
                                                 .fill(p.accent);
                                                 if ui.add(btn).clicked() {
                                                     self.selected_device_idx = idx;
-                                                    connect_req = Some((dev.ip.to_string(), dev.port));
+                                                    connect_req = Some((
+                                                        dev.device_name.clone(),
+                                                        dev.ip.to_string(),
+                                                        dev.port,
+                                                        dev.pin_required,
+                                                    ));
                                                 }
                                             },
                                         );
@@ -845,13 +893,19 @@ impl DeckCastApp {
                                 });
                             ui.add_space(6.0);
                         }
-                        if let Some((ip, port)) = connect_req {
-                            let pin = if self.manual_pin_input.trim().is_empty() {
-                                None
+                        if let Some((name, ip, port, pin_required)) = connect_req {
+                            if pin_required && self.manual_pin_input.trim().is_empty() {
+                                self.pending_pin_target = Some((name, ip, port));
+                                self.pin_modal_input.clear();
+                                self.pin_modal_error = None;
                             } else {
-                                Some(self.manual_pin_input.trim().to_string())
-                            };
-                            self.connect_to_host(ip, port, pin);
+                                let pin = if self.manual_pin_input.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(self.manual_pin_input.trim().to_string())
+                                };
+                                self.connect_to_host(ip, port, pin);
+                            }
                         }
                     }
                 });
@@ -883,7 +937,7 @@ impl DeckCastApp {
                         )
                         .fill(p.accent);
                         if ui.add(btn).clicked() {
-                            self.connect_manual();
+                            self.connect_manual(discovered);
                         }
                     });
                 });
@@ -1024,5 +1078,72 @@ impl DeckCastApp {
                 });
             });
         });
+    }
+
+    fn render_pin_prompt_modal(&mut self, ctx: &egui::Context, p: Palette) {
+        let Some((host_name, host_ip, host_port)) = self.pending_pin_target.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut submit = false;
+        let mut cancel = false;
+
+        egui::Window::new(format!("Enter 6-Digit PIN — {host_name}"))
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("Connecting to {host_name} ({host_ip}:{host_port})"))
+                        .color(p.text_muted),
+                );
+                ui.add_space(8.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.pin_modal_input)
+                        .hint_text("6-digit PIN from Host")
+                        .font(egui::FontId::monospace(24.0))
+                        .desired_width(220.0),
+                );
+                resp.request_focus();
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit = true;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+                if let Some(err) = &self.pin_modal_error {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(err).color(p.danger).small());
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let connect_btn = egui::Button::new(
+                        RichText::new("Pair & Connect").color(Color32::WHITE).strong(),
+                    )
+                    .fill(p.accent);
+                    if ui.add(connect_btn).clicked() {
+                        submit = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if cancel || !open {
+            self.pending_pin_target = None;
+            self.pin_modal_error = None;
+            return;
+        }
+        if submit {
+            let pin = self.pin_modal_input.trim().to_string();
+            if pin.is_empty() {
+                self.pin_modal_error = Some("Please enter the 6-digit PIN shown on the Host.".into());
+            } else {
+                self.manual_pin_input = pin.clone();
+                self.connect_to_host(host_ip, host_port, Some(pin));
+            }
+        }
     }
 }

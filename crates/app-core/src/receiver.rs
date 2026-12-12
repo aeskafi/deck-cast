@@ -125,24 +125,49 @@ impl ReceiverHandle {
             other => return Err(anyhow!("expected PairResult, got {other:?}")),
         }
 
-        // 3. Bind UDP video & audio receivers BEFORE telling Host to start streaming
-        let video_rx = VideoReceiverHandle::start(
-            0,
+        // 3. Bind predictable UDP video & audio ports (54718/54719, falling back to ephemeral :0 if busy)
+        let video_rx = match VideoReceiverHandle::start(
+            deckcast_protocol::DEFAULT_VIDEO_PORT,
             params.stream_config.width,
             params.stream_config.height,
             params.stream_config.codec,
             &diag,
-            frame_slot,
+            frame_slot.clone(),
             Arc::clone(&stats),
             audio_control.clone(),
         )
-        .await?;
+        .await
+        {
+            Ok(v) => v,
+            Err(_) => {
+                VideoReceiverHandle::start(
+                    0,
+                    params.stream_config.width,
+                    params.stream_config.height,
+                    params.stream_config.codec,
+                    &diag,
+                    frame_slot,
+                    Arc::clone(&stats),
+                    audio_control.clone(),
+                )
+                .await?
+            }
+        };
 
         let audio_rx = if params.stream_config.audio_enabled {
-            Some(
-                AudioReceiverHandle::start(0, audio_control.clone(), params.headless_audio)
-                    .await?,
+            match AudioReceiverHandle::start(
+                deckcast_protocol::DEFAULT_AUDIO_PORT,
+                audio_control.clone(),
+                params.headless_audio,
             )
+            .await
+            {
+                Ok(a) => Some(a),
+                Err(_) => Some(
+                    AudioReceiverHandle::start(0, audio_control.clone(), params.headless_audio)
+                        .await?,
+                ),
+            }
         } else {
             None
         };

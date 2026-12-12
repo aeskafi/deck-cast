@@ -1,18 +1,19 @@
 use crate::audio::AudioControlState;
-use crate::capture::{select_capture_backend, CaptureBackendKind};
+use crate::capture::{select_capture_backend, CaptureBackendKind, CaptureSelection};
 use crate::codec::{select_decoder, select_encoder, AnnexBFrameSplitter};
 use crate::diagnostics::DiagnosticReport;
+use crate::portal::PortalScreenCastSession;
 use crate::traits::{CaptureBackend, CodecBackend, DecodedVideoFrame, LatestFrameSlot, MediaTransport};
 use crate::transport::UdpMediaTransport;
 use anyhow::{Context, Result};
 use deckcast_protocol::{
-    MediaPacketKind, StreamConfig, StreamStats, VideoCodec, FLAG_KEYFRAME,
+    DisplayMode, MediaPacketKind, StreamConfig, StreamStats, VideoCodec, FLAG_KEYFRAME,
 };
 use std::net::SocketAddr;
 use std::process::Stdio;
 use std::sync::{Arc, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
@@ -47,9 +48,57 @@ impl VideoSenderHandle {
         capture_offset: (i32, i32),
         stats_out: Arc<RwLock<StreamStats>>,
     ) -> Result<Self> {
-        let capture = select_capture_backend(&config, diag, capture_offset.0, capture_offset.1);
+        let mut capture = select_capture_backend(&config, diag, capture_offset.0, capture_offset.1);
         let encoder = select_encoder(config.codec, diag);
         let transport = UdpMediaTransport::bind("0.0.0.0:0").await?;
+
+        // Acquire a real XDG ScreenCast Portal session when PipeWirePortal is chosen on Linux.
+        // If unavailable or cancelled, degrade gracefully to X11/XWayland capture.
+        #[cfg(target_os = "linux")]
+        let mut portal_session: Option<PortalScreenCastSession> = None;
+        #[cfg(not(target_os = "linux"))]
+        let portal_session: Option<PortalScreenCastSession> = None;
+
+        #[cfg(target_os = "linux")]
+        if capture.kind == CaptureBackendKind::PipeWirePortal {
+            let prefer_virtual = config.display_mode == DisplayMode::Extend;
+            match tokio::time::timeout(
+                Duration::from_secs(30),
+                PortalScreenCastSession::acquire(prefer_virtual),
+            )
+            .await
+            {
+                Ok(Ok(sess)) => {
+                    portal_session = Some(sess);
+                }
+                Ok(Err(e)) => {
+                    warn!("XDG ScreenCast Portal unavailable ({e:#}); falling back to X11/XWayland capture");
+                    if std::env::var("DISPLAY").is_ok() {
+                        capture = CaptureSelection {
+                            kind: CaptureBackendKind::X11Shm,
+                            label: "X11 / XWayland Capture (Portal Fallback)".into(),
+                            offset_x: capture_offset.0,
+                            offset_y: capture_offset.1,
+                        };
+                    } else {
+                        return Err(e).context("ScreenCast Portal failed and no X11 DISPLAY is set");
+                    }
+                }
+                Err(_) => {
+                    warn!("XDG ScreenCast Portal timed out; falling back to X11/XWayland capture");
+                    if std::env::var("DISPLAY").is_ok() {
+                        capture = CaptureSelection {
+                            kind: CaptureBackendKind::X11Shm,
+                            label: "X11 / XWayland Capture (Portal Timeout Fallback)".into(),
+                            offset_x: capture_offset.0,
+                            offset_y: capture_offset.1,
+                        };
+                    } else {
+                        anyhow::bail!("ScreenCast Portal prompt timed out and no X11 DISPLAY is set");
+                    }
+                }
+            }
+        }
 
         let info_res = VideoSenderStartResult {
             encoder_label: encoder.display_label.clone(),
@@ -67,31 +116,103 @@ impl VideoSenderHandle {
         let encoder_label = encoder.display_label.clone();
         let hw_accel = encoder.hw_accelerated;
 
-        let mut cmd = if capture.kind == CaptureBackendKind::PipeWirePortal {
-            // GStreamer PipeWire native path -> Annex-B H.264/HEVC on stdout
-            let mut g = Command::new("gst-launch-1.0");
-            let gst_enc = if encoder.hw_accelerated && encoder.ffmpeg_encoder == "h264_vaapi" {
-                format!(
-                    "vaapipostproc ! video/x-raw,width={},height={} ! vaapih264enc bitrate={} keyframe-period={} ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream",
-                    config.width, config.height, config.bitrate_kbps, config.gop_frames
-                )
-            } else {
-                format!(
-                    "videoconvert ! videoscale ! video/x-raw,format=I420,width={},height={} ! x264enc tune=zerolatency speed-preset=ultrafast bitrate={} key-int-max={} bframes=0 ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream",
-                    config.width, config.height, config.bitrate_kbps, config.gop_frames
-                )
-            };
-            let pipeline_str = format!(
-                "pipewiresrc do-timestamp=true ! {gst_enc} ! fdsink fd=1"
-            );
-            g.args(["-q", "sh", "-c", &pipeline_str]);
-            // Use `sh -c` cleanly instead of gst-launch arg list mismatch:
-            let mut sh = Command::new("sh");
-            sh.args(["-c", &format!("gst-launch-1.0 -q {pipeline_str}")]);
-            sh
+        let mut gst_child: Option<tokio::process::Child> = None;
+
+        let mut child = if capture.kind == CaptureBackendKind::PipeWirePortal {
+            #[cfg(target_os = "linux")]
+            {
+                let sess = portal_session
+                    .as_ref()
+                    .context("missing portal session for PipeWire capture")?;
+                let node_id = sess.node_id;
+                let pw_fd = sess.raw_fd();
+
+                // Stage 1: GStreamer pipewiresrc (using portal FD & node_id) -> raw NV12 frames on stdout
+                let mut gst = Command::new("gst-launch-1.0");
+                gst.args([
+                    "-q",
+                    "pipewiresrc",
+                    &format!("fd={pw_fd}"),
+                    &format!("path={node_id}"),
+                    "do-timestamp=true",
+                    "keepalive-time=1000",
+                    "!",
+                    "videoconvert",
+                    "!",
+                    "videoscale",
+                    "!",
+                    &format!(
+                        "video/x-raw,format=NV12,width={},height={}",
+                        config.width, config.height
+                    ),
+                    "!",
+                    "fdsink",
+                    "fd=1",
+                ]);
+                gst.stdout(Stdio::piped()).stderr(Stdio::piped());
+                let mut gst_proc = gst
+                    .spawn()
+                    .context("failed to spawn gst-launch-1.0 pipewiresrc")?;
+                if let Some(gst_err) = gst_proc.stderr.take() {
+                    spawn_stderr_logger("gst-pipewire", gst_err);
+                }
+                let mut gst_out = gst_proc.stdout.take().context("gst stdout missing")?;
+
+                // Stage 2: FFmpeg hardware VA-API (or software libx264) encoder reading raw NV12 from stdin
+                let mut ff = Command::new("ffmpeg");
+                ff.args(["-hide_banner", "-loglevel", "warning"]);
+                if let Some(ref node) = encoder.vaapi_node {
+                    if encoder.ffmpeg_encoder.ends_with("_vaapi") {
+                        ff.args(["-vaapi_device", node]);
+                    }
+                }
+                ff.args([
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "nv12",
+                    "-s",
+                    &format!("{}x{}", config.width, config.height),
+                    "-r",
+                    &config.fps.to_string(),
+                    "-i",
+                    "pipe:0",
+                ]);
+                ff.args(encoder.ffmpeg_encode_args(&config));
+                ff.stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+
+                let mut ff_proc = ff
+                    .spawn()
+                    .with_context(|| format!("failed to spawn video encoder ({})", encoder.display_label))?;
+                let mut ff_in = ff_proc.stdin.take().context("ffmpeg stdin missing")?;
+
+                // Async bridge: GStreamer raw NV12 stdout -> FFmpeg stdin
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 256 * 1024];
+                    loop {
+                        match gst_out.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if ff_in.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+
+                gst_child = Some(gst_proc);
+                ff_proc
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                anyhow::bail!("PipeWirePortal is Linux-only")
+            }
         } else {
             let mut f = Command::new("ffmpeg");
-            f.args(["-hide_banner", "-loglevel", "error"]);
+            f.args(["-hide_banner", "-loglevel", "warning"]);
             if let Some(ref node) = encoder.vaapi_node {
                 if encoder.ffmpeg_encoder.ends_with("_vaapi") {
                     f.args(["-vaapi_device", node]);
@@ -99,13 +220,15 @@ impl VideoSenderHandle {
             }
             f.args(capture.ffmpeg_input_args(&config));
             f.args(encoder.ffmpeg_encode_args(&config));
-            f
+            f.stdout(Stdio::piped()).stderr(Stdio::piped());
+            f.spawn()
+                .with_context(|| format!("failed to spawn video encoder ({})", encoder.display_label))?
         };
 
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("failed to spawn video encoder ({})", encoder.display_label))?;
+        if let Some(ff_err) = child.stderr.take() {
+            spawn_stderr_logger("ffmpeg-sender", ff_err);
+        }
+
         let mut stdout = child
             .stdout
             .take()
@@ -122,6 +245,8 @@ impl VideoSenderHandle {
         );
 
         tokio::spawn(async move {
+            // Keep portal_session alive for the entire streaming task lifetime
+            let _keep_portal_alive = portal_session;
             let mut splitter = AnnexBFrameSplitter::new(codec);
             let mut read_buf = vec![0u8; 64 * 1024];
             let mut frame_id = 1u32;
@@ -134,13 +259,19 @@ impl VideoSenderHandle {
                 tokio::select! {
                     _ = &mut stop_rx => {
                         let _ = child.kill().await;
+                        if let Some(mut g) = gst_child.take() {
+                            let _ = g.kill().await;
+                        }
                         break;
                     }
                     res = stdout.read(&mut read_buf) => {
                         match res {
                             Ok(0) => {
-                                debug!("Video sender stdout EOF");
+                                warn!("Video sender encoder stdout ended (total_frames={total_frames})");
                                 let _ = child.kill().await;
+                                if let Some(mut g) = gst_child.take() {
+                                    let _ = g.kill().await;
+                                }
                                 break;
                             }
                             Ok(n) => {
@@ -185,6 +316,9 @@ impl VideoSenderHandle {
                             Err(e) => {
                                 warn!("Video sender read error: {e}");
                                 let _ = child.kill().await;
+                                if let Some(mut g) = gst_child.take() {
+                                    let _ = g.kill().await;
+                                }
                                 break;
                             }
                         }
@@ -204,6 +338,18 @@ impl VideoSenderHandle {
             let _ = tx.send(());
         }
     }
+}
+
+fn spawn_stderr_logger(tag: &'static str, stderr: tokio::process::ChildStderr) {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = reader.next_line().await {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                warn!("[{tag}] {trimmed}");
+            }
+        }
+    });
 }
 
 impl Drop for VideoSenderHandle {
@@ -279,11 +425,14 @@ impl VideoReceiverHandle {
         ]);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn video decoder ({})", decoder.display_label))?;
+        if let Some(dec_err) = child.stderr.take() {
+            spawn_stderr_logger("ffmpeg-decoder", dec_err);
+        }
         let mut dec_stdin = child.stdin.take().context("decoder stdin missing")?;
         let mut dec_stdout = child.stdout.take().context("decoder stdout missing")?;
 

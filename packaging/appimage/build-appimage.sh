@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="${DECKCAST_VERSION:-0.1.1}"
+VERSION="${DECKCAST_VERSION:-0.1.2}"
 APPDIR="$ROOT_DIR/target/DeckCast.AppDir"
 OUT_DIR="$ROOT_DIR/dist"
 APPIMAGE_OUT="$OUT_DIR/DeckCast-${VERSION}-x86_64.AppImage"

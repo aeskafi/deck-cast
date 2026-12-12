@@ -53,19 +53,26 @@ impl CaptureBackend for CaptureSelection {
             ],
             CaptureBackendKind::X11Shm => {
                 let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".into());
+                let (grab_w, grab_h) = detect_x11_capture_size(
+                    config.width,
+                    config.height,
+                    self.offset_x,
+                    self.offset_y,
+                );
                 let input = format!("{display}+{},{}", self.offset_x, self.offset_y);
-                vec![
+                let mut args = vec![
                     "-f".into(),
                     "x11grab".into(),
                     "-draw_mouse".into(),
                     "1".into(),
                     "-framerate".into(),
                     config.fps.to_string(),
-                    "-video_size".into(),
-                    format!("{}x{}", config.width, config.height),
-                    "-i".into(),
-                    input,
-                ]
+                ];
+                if let (Some(w), Some(h)) = (grab_w, grab_h) {
+                    args.extend(["-video_size".into(), format!("{w}x{h}")]);
+                }
+                args.extend(["-i".into(), input]);
+                args
             }
             CaptureBackendKind::DxgiDesktopDuplication => vec![
                 "-f".into(),
@@ -175,5 +182,57 @@ pub fn select_capture_backend(
             offset_x: 0,
             offset_y: 0,
         }
+    }
+}
+
+/// Detect the active X11 root/screen dimensions so `x11grab` never fails with
+/// "Capture area outside the screen size" when the Receiver requests a larger
+/// resolution (e.g. 1080p) than the Host display (e.g. Steam Deck 1280x800).
+fn detect_x11_capture_size(
+    requested_w: u32,
+    requested_h: u32,
+    offset_x: i32,
+    offset_y: i32,
+) -> (Option<u32>, Option<u32>) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("xrandr").arg("--query").output() {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                // First try matching the current virtual framebuffer ("Screen 0: ... current W x H")
+                if let Some(first_line) = text.lines().next() {
+                    if let Some(pos) = first_line.find("current ") {
+                        let rest = &first_line[pos + 8..];
+                        let parts: Vec<&str> = rest.split_whitespace().collect();
+                        if parts.len() >= 3 && parts[1] == "x" {
+                            if let (Ok(fb_w), Ok(fb_h)) = (
+                                parts[0].parse::<u32>(),
+                                parts[2].trim_end_matches(',').parse::<u32>(),
+                            ) {
+                                let avail_w = fb_w.saturating_sub(offset_x.max(0) as u32);
+                                let avail_h = fb_h.saturating_sub(offset_y.max(0) as u32);
+                                if avail_w >= 64 && avail_h >= 64 {
+                                    // In Mirror mode (offset 0,0), grab full primary monitor/FB and scale cleanly
+                                    if offset_x == 0 && offset_y == 0 {
+                                        return (Some(avail_w), Some(avail_h));
+                                    }
+                                    return (
+                                        Some(requested_w.min(avail_w)),
+                                        Some(requested_h.min(avail_h)),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Omit -video_size if xrandr isn't available so ffmpeg grabs full root window automatically
+        let _ = (requested_w, requested_h, offset_x, offset_y);
+        (None, None)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (Some(requested_w), Some(requested_h))
     }
 }

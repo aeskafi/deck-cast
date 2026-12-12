@@ -3,6 +3,7 @@ pub mod capture;
 pub mod codec;
 pub mod diagnostics;
 pub mod pipeline;
+pub mod portal;
 pub mod traits;
 pub mod transport;
 
