@@ -46,8 +46,10 @@ pub struct ViewportActions {
     pub disconnect_requested: bool,
     pub toggle_fullscreen: bool,
     pub audio_changed: bool,
+    pub resolution_change: Option<(u32, u32)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_receiver_viewport(
     ctx: &egui::Context,
     vp: &mut ViewportState,
@@ -55,12 +57,14 @@ pub fn render_receiver_viewport(
     stats: &StreamStats,
     rx_state: &ReceiverState,
     rx_handle: Option<&ReceiverHandle>,
+    native_screen_size: (u32, u32),
     p: Palette,
 ) -> ViewportActions {
     let mut actions = ViewportActions {
         disconnect_requested: false,
         toggle_fullscreen: false,
         audio_changed: false,
+        resolution_change: None,
     };
 
     // Pull latest decoded frame from hardware/software decoder directly onto OpenGL texture
@@ -212,6 +216,38 @@ pub fn render_receiver_viewport(
                                             vp.scaling_mode = mode;
                                         }
                                     }
+
+                                    ui.separator();
+
+                                    // Live Resolution Switcher (fits Receiver screen cleanly on the fly)
+                                    let cur_res = format!("{}×{}", vp.video_size.0, vp.video_size.1);
+                                    egui::ComboBox::from_id_salt("vp_res_picker")
+                                        .selected_text(RichText::new(cur_res).color(Color32::WHITE))
+                                        .width(108.0)
+                                        .show_ui(ui, |ui| {
+                                            let (nw, nh) = native_screen_size;
+                                            let fit_lbl = format!("Fit Screen ({nw}×{nh})");
+                                            if ui
+                                                .selectable_label(vp.video_size == (nw, nh), fit_lbl)
+                                                .clicked()
+                                            {
+                                                actions.resolution_change = Some((nw, nh));
+                                            }
+                                            for (w, h, lbl) in [
+                                                (1280, 800, "1280×800 (Deck)"),
+                                                (1920, 1080, "1920×1080 (1080p)"),
+                                                (1920, 1200, "1920×1200 (16:10)"),
+                                                (1280, 720, "1280×720 (720p)"),
+                                                (2560, 1440, "2560×1440 (1440p)"),
+                                            ] {
+                                                if ui
+                                                    .selectable_label(vp.video_size == (w, h), lbl)
+                                                    .clicked()
+                                                {
+                                                    actions.resolution_change = Some((w, h));
+                                                }
+                                            }
+                                        });
 
                                     ui.separator();
 

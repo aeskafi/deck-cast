@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="${DECKCAST_VERSION:-0.1.2}"
+VERSION="${DECKCAST_VERSION:-0.1.3}"
 ARCH="${DECKCAST_ARCH:-amd64}"
 PKG_DIR="$ROOT_DIR/target/deb-stage/deckcast_${VERSION}_${ARCH}"
 OUT_DIR="$ROOT_DIR/dist"
@@ -56,8 +56,8 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: DeckCast Maintainers <maintainers@deckcast.dev>
-Depends: libc6, ffmpeg, libgl1, libx11-6, libxkbcommon0
-Recommends: mesa-va-drivers, pipewire-audio | pulseaudio-utils, gstreamer1.0-pipewire, xdotool
+Depends: libc6, ffmpeg, libgl1, libx11-6, libxkbcommon0, pipewire-audio | pulseaudio-utils, gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good
+Recommends: mesa-va-drivers, intel-media-va-driver, vainfo, xdotool
 Description: Low-latency multi-platform network external display
  Turn any Linux, Windows, or macOS computer into a low-latency wireless or
  USB-C external display for another computer (designed first for Steam Deck

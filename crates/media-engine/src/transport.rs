@@ -1,6 +1,7 @@
 use crate::traits::MediaTransport;
 use anyhow::{Context, Result};
 use deckcast_protocol::{fragment_frame, FrameReassembler, MediaPacketKind, ReassembledFrame};
+use socket2::{Domain, Protocol, Socket, Type};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -15,12 +16,29 @@ pub struct UdpMediaTransport {
 
 impl UdpMediaTransport {
     pub async fn bind(addr: &str) -> Result<Self> {
-        let socket = UdpSocket::bind(addr)
-            .await
+        let sock_addr: SocketAddr = addr
+            .parse()
+            .with_context(|| format!("invalid UDP bind address: {addr}"))?;
+        let domain = if sock_addr.is_ipv4() {
+            Domain::IPV4
+        } else {
+            Domain::IPV6
+        };
+        let raw = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+            .context("failed to create UDP socket")?;
+        let _ = raw.set_reuse_address(true);
+        // Large kernel socket buffers prevent packet drops during Wi-Fi keyframe bursts
+        let _ = raw.set_recv_buffer_size(4 * 1024 * 1024);
+        let _ = raw.set_send_buffer_size(2 * 1024 * 1024);
+        raw.set_nonblocking(true)?;
+        raw.bind(&sock_addr.into())
             .with_context(|| format!("failed to bind UDP media socket on {addr}"))?;
+
+        let std_sock: std::net::UdpSocket = raw.into();
+        let socket = UdpSocket::from_std(std_sock)?;
         Ok(Self {
             socket: Arc::new(socket),
-            reassembler: Arc::new(Mutex::new(FrameReassembler::new(6))),
+            reassembler: Arc::new(Mutex::new(FrameReassembler::new(12))),
         })
     }
 
@@ -49,9 +67,14 @@ impl MediaTransport for UdpMediaTransport {
     ) -> Pin<Box<dyn Future<Output = Result<usize>> + Send + 'a>> {
         Box::pin(async move {
             let packets = fragment_frame(kind, frame_id, timestamp_us, flags, payload);
+            let pace_burst = packets.len() > 10;
             let mut total_bytes = 0usize;
-            for pkt in packets {
-                total_bytes += self.socket.send_to(&pkt, target).await?;
+            for (idx, pkt) in packets.iter().enumerate() {
+                total_bytes += self.socket.send_to(pkt, target).await?;
+                // Gentle micro-pacing on large keyframes prevents Wi-Fi ring buffer drops
+                if pace_burst && (idx + 1) % 8 == 0 {
+                    tokio::time::sleep(std::time::Duration::from_micros(150)).await;
+                }
             }
             Ok(total_bytes)
         })

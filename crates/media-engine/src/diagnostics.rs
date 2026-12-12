@@ -138,6 +138,7 @@ fn list_ffmpeg_hwaccels() -> Vec<String> {
 }
 
 /// Test whether a VA-API encoder accepts bitrate-controlled mode (`-b:v`) vs CQP-only (`-qp`).
+/// Uses 256x256 so AMD VCN (Steam Deck OLED) minimum surface size requirements are satisfied.
 fn probe_vaapi_bitrate_mode(encoder: &str, vaapi_node: &str) -> bool {
     Command::new("ffmpeg")
         .args([
@@ -149,7 +150,7 @@ fn probe_vaapi_bitrate_mode(encoder: &str, vaapi_node: &str) -> bool {
             "-f",
             "lavfi",
             "-i",
-            "color=c=black:s=64x64:r=15:d=0.1",
+            "color=c=black:s=256x256:r=30:d=0.1",
             "-vf",
             "format=nv12,hwupload",
             "-c:v",
@@ -169,7 +170,7 @@ fn probe_vaapi_bitrate_mode(encoder: &str, vaapi_node: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Actually test-decode a 1-frame H.264 stream to RGBA with the requested hwaccel
+/// Actually test-decode a 256x256 H.264 stream to RGBA with the requested hwaccel
 /// so Receivers never get stuck on a black screen due to missing decode profiles.
 fn probe_decoder_works(hwaccel: &str, vaapi_node: Option<&str>) -> bool {
     let sample = Command::new("ffmpeg")
@@ -180,7 +181,7 @@ fn probe_decoder_works(hwaccel: &str, vaapi_node: Option<&str>) -> bool {
             "-f",
             "lavfi",
             "-i",
-            "color=c=blue:s=64x64:r=15:d=0.1",
+            "color=c=blue:s=256x256:r=30:d=0.1",
             "-c:v",
             "libx264",
             "-preset",
@@ -233,11 +234,11 @@ fn probe_decoder_works(hwaccel: &str, vaapi_node: Option<&str>) -> bool {
     }
     child
         .wait_with_output()
-        .map(|o| o.status.success() && o.stdout.len() >= 64 * 64 * 4)
+        .map(|o| o.status.success() && o.stdout.len() >= 256 * 256 * 4)
         .unwrap_or(false)
 }
 
-/// Actually test-encode a 64x64 frame so broken drivers or headless sandboxes degrade cleanly.
+/// Actually test-encode a 256x256 frame (satisfies AMD VCN / Steam Deck minimum resolution).
 fn probe_encoder_works(encoder: &str, vaapi_node: Option<&str>) -> bool {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error"]);
@@ -251,7 +252,7 @@ fn probe_encoder_works(encoder: &str, vaapi_node: Option<&str>) -> bool {
             "-f",
             "lavfi",
             "-i",
-            "color=c=black:s=64x64:r=15:d=0.1",
+            "color=c=black:s=256x256:r=30:d=0.1",
             "-vf",
             "format=nv12,hwupload",
             "-c:v",
@@ -271,7 +272,7 @@ fn probe_encoder_works(encoder: &str, vaapi_node: Option<&str>) -> bool {
             "-f",
             "lavfi",
             "-i",
-            "color=c=black:s=64x64:r=15:d=0.1",
+            "color=c=black:s=256x256:r=30:d=0.1",
             "-c:v",
             encoder,
             "-frames:v",

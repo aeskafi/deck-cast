@@ -57,4 +57,7 @@ if command -v python3 >/dev/null 2>&1 && [[ -f "$SCRIPT_DIR/add-to-steam.py" ]];
 fi
 
 echo ""
+echo "==> Running automatic hardware & media environment check:"
+"$INSTALL_DIR/DeckCast.AppImage" --cli --diagnostics || true
+echo ""
 echo "Done! Restart Steam (or switch back to Gaming Mode) to launch DeckCast directly from Library -> Non-Steam."

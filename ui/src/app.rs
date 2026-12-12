@@ -41,6 +41,8 @@ pub struct DeckCastApp {
     pending_pin_target: Option<(String, String, u16)>,
     pin_modal_input: String,
     pin_modal_error: Option<String>,
+    active_connection: Option<(String, u16, Option<String>)>,
+    native_screen_size: (u32, u32),
     selected_device_idx: usize,
     show_advanced: bool,
     show_diagnostics: bool,
@@ -68,6 +70,12 @@ impl DeckCastApp {
 
         let diagnostics = run_system_diagnostics();
         let displays = list_displays();
+        let native_screen_size = displays
+            .iter()
+            .find(|d| d.primary)
+            .or_else(|| displays.first())
+            .map(|d| ((d.width & !1).max(640), (d.height & !1).max(480)))
+            .unwrap_or((1920, 1080));
         let supports_virtual_display = create_display_manager().supports_virtual_display();
         let discovery = DiscoveryService::start(settings.device_id.clone()).ok();
 
@@ -93,6 +101,8 @@ impl DeckCastApp {
             pending_pin_target: None,
             pin_modal_input: String::new(),
             pin_modal_error: None,
+            active_connection: None,
+            native_screen_size,
             settings,
             diagnostics,
             displays,
@@ -183,6 +193,7 @@ impl DeckCastApp {
         self.settings.last_manual_host = format!("{host}:{port}");
         let _ = self.settings.save();
 
+        let pin_saved = pin.clone();
         let params = ReceiverConnectParams {
             device_id: self.settings.device_id.clone(),
             device_name: self.settings.device_name.clone(),
@@ -203,6 +214,11 @@ impl DeckCastApp {
         {
             Ok(handle) => {
                 self.receiver_handle = Some(handle);
+                self.active_connection = Some((host, port, pin_saved));
+                self.viewport.video_size = (
+                    self.settings.stream_config.width,
+                    self.settings.stream_config.height,
+                );
                 self.status_toast = None;
                 self.pending_pin_target = None;
                 self.pin_modal_error = None;
@@ -274,6 +290,7 @@ impl DeckCastApp {
         if let Some(mut rx) = self.receiver_handle.take() {
             rx.disconnect();
         }
+        self.active_connection = None;
         self.frame_slot.clear();
         self.viewport.texture = None;
     }
@@ -386,8 +403,17 @@ impl eframe::App for DeckCastApp {
                     &stats_snapshot,
                     &rx_state,
                     self.receiver_handle.as_ref(),
+                    self.native_screen_size,
                     p,
                 );
+                if let Some((new_w, new_h)) = vp_actions.resolution_change {
+                    self.settings.stream_config.width = (new_w & !1).max(320);
+                    self.settings.stream_config.height = (new_h & !1).max(240);
+                    let _ = self.settings.save();
+                    if let Some((host, port, pin)) = self.active_connection.clone() {
+                        self.connect_to_host(host, port, pin);
+                    }
+                }
                 if vp_actions.toggle_fullscreen {
                     self.viewport.is_fullscreen = !self.viewport.is_fullscreen;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
@@ -974,6 +1000,38 @@ impl DeckCastApp {
                     });
 
                     ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Resolution:").strong());
+                        let (nw, nh) = self.native_screen_size;
+                        let is_native = self.settings.stream_config.width == nw
+                            && self.settings.stream_config.height == nh;
+                        let fit_btn = egui::Button::new(
+                            RichText::new(format!("Match This Screen ({nw}×{nh})"))
+                                .color(if is_native { Color32::WHITE } else { p.text_primary }),
+                        )
+                        .fill(if is_native { p.ok } else { p.surface_elevated });
+                        if ui.add(fit_btn).clicked() {
+                            self.settings.stream_config.width = nw;
+                            self.settings.stream_config.height = nh;
+                            let _ = self.settings.save();
+                        }
+                        for (w, h, lbl) in [
+                            (1280, 800, "1280×800"),
+                            (1920, 1080, "1080p"),
+                            (1920, 1200, "1200p"),
+                            (1280, 720, "720p"),
+                        ] {
+                            let act = self.settings.stream_config.width == w
+                                && self.settings.stream_config.height == h;
+                            if ui.selectable_label(act, lbl).clicked() {
+                                self.settings.stream_config.width = w;
+                                self.settings.stream_config.height = h;
+                                let _ = self.settings.save();
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
                     ui.label(RichText::new("Quality Preset:").strong());
                     ui.add_space(4.0);
                     for preset in [
@@ -1023,20 +1081,20 @@ impl DeckCastApp {
                     if self.show_advanced {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            ui.label("Resolution:");
-                            for (w, h, lbl) in [
-                                (1280, 800, "1280×800"),
-                                (1920, 1080, "1080p"),
-                                (2560, 1440, "1440p"),
-                            ] {
-                                let act = self.settings.stream_config.width == w
-                                    && self.settings.stream_config.height == h;
-                                if ui.selectable_label(act, lbl).clicked() {
-                                    self.settings.stream_config.width = w;
-                                    self.settings.stream_config.height = h;
-                                    self.settings.stream_config.preset = QualityPreset::Custom;
-                                }
-                            }
+                            ui.label("Custom Size:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.settings.stream_config.width)
+                                    .range(640..=3840)
+                                    .speed(16)
+                                    .suffix(" px"),
+                            );
+                            ui.label("×");
+                            ui.add(
+                                egui::DragValue::new(&mut self.settings.stream_config.height)
+                                    .range(480..=2160)
+                                    .speed(16)
+                                    .suffix(" px"),
+                            );
                         });
                         ui.horizontal(|ui| {
                             ui.label("FPS:");

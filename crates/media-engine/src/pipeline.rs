@@ -358,6 +358,66 @@ impl Drop for VideoSenderHandle {
     }
 }
 
+fn spawn_decoder_child(
+    width: u32,
+    height: u32,
+    codec: VideoCodec,
+    hwaccel: Option<&str>,
+    vaapi_node: Option<&str>,
+) -> Result<tokio::process::Child> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-err_detect",
+        "ignore_err",
+        "-probesize",
+        "32768",
+        "-analyzeduration",
+        "100000",
+        "-flags",
+        "low_delay",
+    ]);
+    if let Some(hw) = hwaccel {
+        cmd.args(["-hwaccel", hw]);
+        if hw == "vaapi" {
+            if let Some(node) = vaapi_node {
+                cmd.args(["-hwaccel_device", node]);
+            }
+        }
+    } else {
+        cmd.args(["-threads", "4"]);
+    }
+    let in_fmt = match codec {
+        VideoCodec::H264 => "h264",
+        VideoCodec::Hevc => "hevc",
+    };
+    let scale_arg = format!("scale={width}:{height}");
+    cmd.args([
+        "-f",
+        in_fmt,
+        "-i",
+        "pipe:0",
+        "-fps_mode",
+        "passthrough",
+        "-vf",
+        scale_arg.as_str(),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-flush_packets",
+        "1",
+        "pipe:1",
+    ]);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    cmd.spawn().context("failed to spawn video decoder")
+}
+
 pub struct VideoReceiverHandle {
     pub local_port: u16,
     pub decoder_label: String,
@@ -379,103 +439,26 @@ impl VideoReceiverHandle {
     ) -> Result<Self> {
         let transport = UdpMediaTransport::bind(&format!("0.0.0.0:{bind_port}")).await?;
         let local_port = transport.local_addr()?.port();
-        let decoder = select_decoder(codec, diag);
-
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-probesize",
-            "32768",
-            "-analyzeduration",
-            "100000",
-            "-flags",
-            "low_delay",
-        ]);
-        if let Some(ref hw) = decoder.hwaccel {
-            cmd.args(["-hwaccel", hw]);
-            if hw == "vaapi" {
-                if let Some(ref node) = decoder.vaapi_node {
-                    cmd.args(["-hwaccel_device", node]);
-                }
-            }
-        }
-        let in_fmt = match codec {
-            VideoCodec::H264 => "h264",
-            VideoCodec::Hevc => "hevc",
-        };
-        let scale_arg = format!("scale={width}:{height}");
-        cmd.args([
-            "-f",
-            in_fmt,
-            "-i",
-            "pipe:0",
-            "-fps_mode",
-            "passthrough",
-            "-vf",
-            scale_arg.as_str(),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-flush_packets",
-            "1",
-            "pipe:1",
-        ]);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("failed to spawn video decoder ({})", decoder.display_label))?;
-        if let Some(dec_err) = child.stderr.take() {
-            spawn_stderr_logger("ffmpeg-decoder", dec_err);
-        }
-        let mut dec_stdin = child.stdin.take().context("decoder stdin missing")?;
-        let mut dec_stdout = child.stdout.take().context("decoder stdout missing")?;
+        let initial_decoder = select_decoder(codec, diag);
 
         let (stop_tx, mut stop_rx) = oneshot::channel();
-        let decoder_label = decoder.display_label.clone();
-        let hw_accel = decoder.hw_accelerated;
-
-        // Track last frame metadata (capture timestamp + bytes) across stdin->stdout decode
-        let last_meta: Arc<RwLock<(u32, u64, usize)>> = Arc::new(RwLock::new((0, 0, 0)));
-        let last_meta_rx = Arc::clone(&last_meta);
-        let bytes_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let bytes_counter_rx = Arc::clone(&bytes_counter);
-
-        let stats_reader = Arc::clone(&stats_out);
-        let decoder_label_reader = decoder_label.clone();
-        let frame_bytes = (width as usize) * (height as usize) * 4;
+        let decoder_label = initial_decoder.display_label.clone();
+        let hw_accel = initial_decoder.hw_accelerated;
 
         let transport_arc = Arc::new(transport);
         let transport_stats = Arc::clone(&transport_arc);
 
-        // Task 1: UDP recv -> Decoder stdin
+        // Bounded queue decouples UDP receive from decoder restarts without buffering stale frames
+        let (frame_tx, mut frame_rx) =
+            tokio::sync::mpsc::channel::<deckcast_protocol::ReassembledFrame>(8);
+
         let udp_task = tokio::spawn(async move {
-            let mut got_keyframe = false;
             loop {
                 match transport_arc.recv_frame().await {
                     Ok(frame) => {
-                        if !got_keyframe {
-                            if (frame.flags & FLAG_KEYFRAME) != 0 {
-                                got_keyframe = true;
-                            } else {
-                                // Still feed initial bytes so decoders with inline SPS/PPS start immediately
-                                got_keyframe = true;
-                            }
-                        }
-                        bytes_counter.fetch_add(
-                            frame.data.len() as u64,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                        if let Ok(mut meta) = last_meta.write() {
-                            *meta = (frame.frame_id, frame.timestamp_us, frame.data.len());
-                        }
-                        if dec_stdin.write_all(&frame.data).await.is_err() {
-                            break;
+                        if frame_tx.try_send(frame).is_err() {
+                            // Drop oldest pressure cleanly rather than blocking UDP socket reads
+                            debug!("Video decoder queue busy; dropping stale frame");
                         }
                     }
                     Err(e) => {
@@ -486,93 +469,202 @@ impl VideoReceiverHandle {
             }
         });
 
-        // Task 2: Decoder stdout RGBA -> LatestFrameSlot + Stats
-        let decode_task = tokio::spawn(async move {
-            let mut raw = vec![0u8; frame_bytes];
-            let mut win_start = Instant::now();
-            let mut win_frames = 0u32;
+        let frame_bytes = (width as usize) * (height as usize) * 4;
+        let vaapi_node = initial_decoder.vaapi_node.clone();
+        let initial_hwaccel = initial_decoder.hwaccel.clone();
+
+        // Self-healing Decoder Supervisor:
+        // If HW VA-API decoder crashes on a dropped Wi-Fi UDP packet (VA_STATUS_ERROR_DECODING_ERROR),
+        // immediately respawns in resilient Software mode and syncs on the next keyframe (<= 0.5s).
+        tokio::spawn(async move {
+            let mut use_hwaccel = initial_hwaccel;
+            let mut current_label = if use_hwaccel.is_some() {
+                initial_decoder.display_label.clone()
+            } else {
+                format!("{} Software", codec.display_name())
+            };
+            let mut is_hw = use_hwaccel.is_some();
             let mut total_decoded = 0u64;
+            let mut wait_for_keyframe = false;
 
             loop {
-                match dec_stdout.read_exact(&mut raw).await {
-                    Ok(_) => {
-                        let now_us = now_unix_us();
-                        let (fid, cap_us, _) = last_meta_rx
-                            .read()
-                            .map(|g| *g)
-                            .unwrap_or((0, now_us, 0));
+                let Ok(mut child) = spawn_decoder_child(
+                    width,
+                    height,
+                    codec,
+                    use_hwaccel.as_deref(),
+                    vaapi_node.as_deref(),
+                ) else {
+                    warn!("Failed to spawn decoder; stopping receiver supervisor");
+                    break;
+                };
+                if let Some(dec_err) = child.stderr.take() {
+                    spawn_stderr_logger("ffmpeg-decoder", dec_err);
+                }
+                let Some(mut dec_stdin) = child.stdin.take() else {
+                    let _ = child.kill().await;
+                    break;
+                };
+                let Some(mut dec_stdout) = child.stdout.take() else {
+                    let _ = child.kill().await;
+                    break;
+                };
 
-                        frame_slot.publish(DecodedVideoFrame {
-                            width,
-                            height,
-                            rgba: raw.clone(),
-                            frame_id: fid,
-                            captured_at_us: cap_us,
-                            decoded_at_us: now_us,
-                        });
+                let last_meta: Arc<RwLock<(u32, u64)>> = Arc::new(RwLock::new((0, 0)));
+                let last_meta_rx = Arc::clone(&last_meta);
+                let bytes_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let bytes_counter_rx = Arc::clone(&bytes_counter);
 
-                        win_frames += 1;
-                        total_decoded += 1;
+                let slot_clone = frame_slot.clone();
+                let stats_reader = Arc::clone(&stats_out);
+                let transport_for_stats = Arc::clone(&transport_stats);
+                let audio_clone = audio_state.clone();
+                let active_label = current_label.clone();
+                let active_hw = is_hw;
 
-                        let elapsed = win_start.elapsed().as_secs_f32();
-                        if elapsed >= 0.4 {
-                            let fps = win_frames as f32 / elapsed;
-                            let bytes = bytes_counter_rx
-                                .swap(0, std::sync::atomic::Ordering::Relaxed);
-                            let mbps = (bytes as f32 * 8.0) / (elapsed * 1_000_000.0);
-                            let e2e_ms = if now_us >= cap_us && (now_us - cap_us) < 2_000_000 {
-                                (now_us - cap_us) as f32 / 1000.0
-                            } else {
-                                // Cross-host unsynchronized wall clock fallback: use RTT/2 + decode estimate
-                                let rtt = stats_reader
+                let (dead_tx, mut dead_rx) = oneshot::channel::<()>();
+
+                let reader_task = tokio::spawn(async move {
+                    let mut raw = vec![0u8; frame_bytes];
+                    let mut win_start = Instant::now();
+                    let mut win_frames = 0u32;
+                    let mut local_decoded = total_decoded;
+
+                    loop {
+                        match dec_stdout.read_exact(&mut raw).await {
+                            Ok(_) => {
+                                let now_us = now_unix_us();
+                                let (fid, cap_us) = last_meta_rx
                                     .read()
-                                    .map(|s| s.rtt_ms)
-                                    .unwrap_or(4.0);
-                                (rtt * 0.5) + (1000.0 / fps.max(15.0)) * 0.6
-                            };
-                            let dropped = transport_stats.dropped_frames().await;
-                            let loss_pct = if total_decoded + dropped > 0 {
-                                (dropped as f32 / (total_decoded + dropped) as f32) * 100.0
-                            } else {
-                                0.0
-                            };
+                                    .map(|g| *g)
+                                    .unwrap_or((0, now_us));
 
-                            if let Ok(mut st) = stats_reader.write() {
-                                st.fps = fps;
-                                st.e2e_latency_ms = e2e_ms;
-                                st.bitrate_mbps = mbps;
-                                st.width = width;
-                                st.height = height;
-                                st.codec_label = decoder_label_reader.clone();
-                                st.hw_accelerated = hw_accel;
-                                st.packet_loss_pct = loss_pct;
-                                st.frames_decoded = total_decoded;
-                                st.frames_dropped = dropped;
-                                st.audio_active = audio_state.is_active();
+                                slot_clone.publish(DecodedVideoFrame {
+                                    width,
+                                    height,
+                                    rgba: raw.clone(),
+                                    frame_id: fid,
+                                    captured_at_us: cap_us,
+                                    decoded_at_us: now_us,
+                                });
+
+                                win_frames += 1;
+                                local_decoded += 1;
+
+                                let elapsed = win_start.elapsed().as_secs_f32();
+                                if elapsed >= 0.4 {
+                                    let fps = win_frames as f32 / elapsed;
+                                    let bytes = bytes_counter_rx
+                                        .swap(0, std::sync::atomic::Ordering::Relaxed);
+                                    let mbps = (bytes as f32 * 8.0) / (elapsed * 1_000_000.0);
+                                    let e2e_ms = if now_us >= cap_us && (now_us - cap_us) < 2_000_000 {
+                                        (now_us - cap_us) as f32 / 1000.0
+                                    } else {
+                                        let rtt = stats_reader
+                                            .read()
+                                            .map(|s| s.rtt_ms)
+                                            .unwrap_or(4.0);
+                                        (rtt * 0.5) + (1000.0 / fps.max(15.0)) * 0.6
+                                    };
+                                    let dropped = transport_for_stats.dropped_frames().await;
+                                    let loss_pct = if local_decoded + dropped > 0 {
+                                        (dropped as f32 / (local_decoded + dropped) as f32) * 100.0
+                                    } else {
+                                        0.0
+                                    };
+
+                                    if let Ok(mut st) = stats_reader.write() {
+                                        st.fps = fps;
+                                        st.e2e_latency_ms = e2e_ms;
+                                        st.bitrate_mbps = mbps;
+                                        st.width = width;
+                                        st.height = height;
+                                        st.codec_label = active_label.clone();
+                                        st.hw_accelerated = active_hw;
+                                        st.packet_loss_pct = loss_pct;
+                                        st.frames_decoded = local_decoded;
+                                        st.frames_dropped = dropped;
+                                        st.audio_active = audio_clone.is_active();
+                                    }
+                                    win_start = Instant::now();
+                                    win_frames = 0;
+                                }
                             }
-                            win_start = Instant::now();
-                            win_frames = 0;
+                            Err(_) => {
+                                break;
+                            }
                         }
                     }
-                    Err(_) => {
-                        debug!("Video decoder stdout ended");
-                        break;
+                    let _ = dead_tx.send(());
+                    local_decoded
+                });
+
+                let mut should_stop = false;
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => {
+                            should_stop = true;
+                            break;
+                        }
+                        _ = &mut dead_rx => {
+                            warn!("Video decoder process exited unexpectedly (was: {current_label})");
+                            break;
+                        }
+                        maybe_frame = frame_rx.recv() => {
+                            let Some(frame) = maybe_frame else {
+                                should_stop = true;
+                                break;
+                            };
+                            if wait_for_keyframe {
+                                if (frame.flags & FLAG_KEYFRAME) == 0 {
+                                    continue;
+                                }
+                                wait_for_keyframe = false;
+                            }
+                            bytes_counter.fetch_add(
+                                frame.data.len() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            if let Ok(mut meta) = last_meta.write() {
+                                *meta = (frame.frame_id, frame.timestamp_us);
+                            }
+                            if dec_stdin.write_all(&frame.data).await.is_err() {
+                                warn!("Video decoder stdin broke (was: {current_label})");
+                                break;
+                            }
+                        }
                     }
                 }
-            }
-        });
 
-        // Supervisor task for clean shutdown
-        tokio::spawn(async move {
-            let _ = (&mut stop_rx).await;
+                let _ = child.kill().await;
+                if let Ok(updated_total) = reader_task.await {
+                    total_decoded = updated_total;
+                }
+
+                if should_stop {
+                    break;
+                }
+
+                // Auto-recover: switch from fragile HW decode to resilient Software decode and wait for next IDR
+                if use_hwaccel.is_some() {
+                    warn!(
+                        "Switching Receiver from HW decode ({current_label}) to resilient Software decode after UDP frame error"
+                    );
+                    use_hwaccel = None;
+                    is_hw = false;
+                    current_label = format!("{} Software (Auto-Recovered)", codec.display_name());
+                } else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                wait_for_keyframe = true;
+            }
+
             udp_task.abort();
-            decode_task.abort();
-            let _ = child.kill().await;
         });
 
         info!(
             "Video receiver listening on UDP :{} using {} ({}x{})",
-            local_port, decoder.display_label, width, height
+            local_port, decoder_label, width, height
         );
 
         Ok(Self {

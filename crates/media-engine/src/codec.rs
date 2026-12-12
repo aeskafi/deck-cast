@@ -22,18 +22,30 @@ impl CodecBackend for EncoderSelection {
     }
 
     fn ffmpeg_encode_args(&self, config: &StreamConfig) -> Vec<String> {
+        // Ensure even dimensions required by YUV420P/NV12 hardware encoders
+        let out_w = (config.width & !1).max(64);
+        let out_h = (config.height & !1).max(64);
+        // Aspect-preserving fit + black padding so 16:10 Steam Deck fits cleanly on 16:9 laptops without distortion
+        let fit_scale = format!(
+            "scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2"
+        );
         let bitrate = format!("{}k", config.bitrate_kbps);
         let maxrate = format!("{}k", (config.bitrate_kbps as f32 * 1.15) as u32);
         let bufsize = format!("{}k", (config.bitrate_kbps / 2).max(1000));
-        let gop = config.gop_frames.max(15).to_string();
+        // Short GOP (max 30 frames = 0.5s at 60fps) gives fast recovery over Wi-Fi UDP
+        let gop = config.gop_frames.clamp(15, 30).to_string();
 
         let mut args = Vec::new();
         if self.ffmpeg_encoder.ends_with("_vaapi") {
             args.extend([
                 "-vf".into(),
-                format!("scale={}:{},format=nv12,hwupload", config.width, config.height),
+                format!("{fit_scale},format=nv12,hwupload"),
                 "-c:v".into(),
                 self.ffmpeg_encoder.clone(),
+                "-async_depth".into(),
+                "1".into(),
+                "-idr_interval".into(),
+                "0".into(),
                 "-bf".into(),
                 "0".into(),
                 "-g".into(),
@@ -51,20 +63,20 @@ impl CodecBackend for EncoderSelection {
             } else {
                 // CQP-only VA-API drivers: map requested bitrate smoothly to quantization quality
                 let qp = if config.bitrate_kbps >= 24_000 {
-                    "16"
+                    "18"
                 } else if config.bitrate_kbps >= 15_000 {
-                    "20"
+                    "21"
                 } else if config.bitrate_kbps >= 8_000 {
-                    "23"
+                    "24"
                 } else {
-                    "26"
+                    "27"
                 };
                 args.extend(["-qp".into(), qp.into()]);
             }
         } else if self.ffmpeg_encoder.ends_with("_nvenc") {
             args.extend([
                 "-vf".into(),
-                format!("scale={}:{},format=yuv420p", config.width, config.height),
+                format!("{fit_scale},format=yuv420p"),
                 "-c:v".into(),
                 self.ffmpeg_encoder.clone(),
                 "-preset".into(),
@@ -87,7 +99,7 @@ impl CodecBackend for EncoderSelection {
         } else if self.ffmpeg_encoder.ends_with("_videotoolbox") {
             args.extend([
                 "-vf".into(),
-                format!("scale={}:{},format=nv12", config.width, config.height),
+                format!("{fit_scale},format=nv12"),
                 "-c:v".into(),
                 self.ffmpeg_encoder.clone(),
                 "-realtime".into(),
@@ -104,7 +116,7 @@ impl CodecBackend for EncoderSelection {
         } else if self.ffmpeg_encoder == "libx265" {
             args.extend([
                 "-vf".into(),
-                format!("scale={}:{},format=yuv420p", config.width, config.height),
+                format!("{fit_scale},format=yuv420p"),
                 "-c:v".into(),
                 "libx265".into(),
                 "-preset".into(),
@@ -117,10 +129,10 @@ impl CodecBackend for EncoderSelection {
                 bitrate,
             ]);
         } else {
-            // libx264 ultra-low-latency software fallback
+            // libx264 ultra-low-latency software encoder with repeat-headers for instant UDP recovery
             args.extend([
                 "-vf".into(),
-                format!("scale={}:{},format=yuv420p", config.width, config.height),
+                format!("{fit_scale},format=yuv420p"),
                 "-c:v".into(),
                 "libx264".into(),
                 "-preset".into(),
@@ -129,6 +141,8 @@ impl CodecBackend for EncoderSelection {
                 "zerolatency".into(),
                 "-profile:v".into(),
                 "baseline".into(),
+                "-x264-params".into(),
+                format!("repeat-headers=1:annexb=1:sliced-threads=1:keyint={gop}:min-keyint={gop}:scenecut=0"),
                 "-bf".into(),
                 "0".into(),
                 "-g".into(),
